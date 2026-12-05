@@ -11,7 +11,11 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use gif::{Encoder, Frame, Repeat};
 use image::{AnimationDecoder, codecs::gif::GifDecoder};
-use tokio::{fs, process::Command, time::{Duration, sleep}};
+use tokio::{
+    fs,
+    process::Command,
+    time::{Duration, sleep},
+};
 use walkdir::WalkDir;
 
 use crate::{
@@ -877,12 +881,14 @@ async fn convert_video_to_mp4(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let output = run_cancellable_output(command, canceled).await.with_context(|| {
-        format!(
-            "failed to launch ffmpeg to convert '{}' into MP4",
-            source_path.display()
-        )
-    })?;
+    let output = run_cancellable_output(command, canceled)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to launch ffmpeg to convert '{}' into MP4",
+                source_path.display()
+            )
+        })?;
 
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1000,12 +1006,14 @@ async fn extract_video_frames_with_ffmpeg(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let output = run_cancellable_output(command, canceled).await.with_context(|| {
-        format!(
-            "failed to launch ffmpeg for control video extraction from {}",
-            video_path.display()
-        )
-    })?;
+    let output = run_cancellable_output(command, canceled)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to launch ffmpeg for control video extraction from {}",
+                video_path.display()
+            )
+        })?;
 
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1242,7 +1250,9 @@ fn source_tree_newer_than_cli(diffuse_runtime_dir: &Path, cli_path: &Path) -> bo
             if entry.depth() == 0 {
                 return true;
             }
-            if entry.file_type().is_dir() && (name.eq_ignore_ascii_case(BUILD_DIR_NAME) || name == ".git") {
+            if entry.file_type().is_dir()
+                && (name.eq_ignore_ascii_case(BUILD_DIR_NAME) || name == ".git")
+            {
                 return false;
             }
             true
@@ -1252,7 +1262,11 @@ fn source_tree_newer_than_cli(diffuse_runtime_dir: &Path, cli_path: &Path) -> bo
         let Ok(relative) = entry.path().strip_prefix(diffuse_runtime_dir) else {
             continue;
         };
-        if relative.components().next().is_some_and(|component| component.as_os_str() == BUILD_DIR_NAME) {
+        if relative
+            .components()
+            .next()
+            .is_some_and(|component| component.as_os_str() == BUILD_DIR_NAME)
+        {
             continue;
         }
 
@@ -1332,9 +1346,7 @@ fn detect_runtime_recipe(
             "This Wan2.2 high-noise GGUF is a companion diffusion file, not the primary dropdown choice.".to_string(),
         ];
         if low_noise_pair.is_none() {
-            missing.push(
-                "matching Wan2.2 low-noise GGUF partner".to_string(),
-            );
+            missing.push("matching Wan2.2 low-noise GGUF partner".to_string());
         }
         let mut recipe = base_recipe(diffuse_runtime_dir, RuntimeFamily::Wan, model_path);
         recipe.supported_kinds = vec![MediaKind::Image, MediaKind::Gif, MediaKind::Video];
@@ -1724,7 +1736,8 @@ fn detect_runtime_recipe(
         let supports_video_reference = wan_supports_video_reference(variant);
         let (resolved_model_path, high_noise, pair_note) =
             resolve_wan_model_paths(models_dir, model_path, &lower, variant);
-        let pair_quant_mismatch = wan_pair_quant_mismatch(&resolved_model_path, high_noise.as_deref());
+        let pair_quant_mismatch =
+            wan_pair_quant_mismatch(&resolved_model_path, high_noise.as_deref());
 
         let vae = resolve_wan_vae_path(models_dir, &lower, variant);
         let t5 = find_first_file(models_dir, &["umt5"], &["gguf", "safetensors"])
@@ -2449,9 +2462,9 @@ fn resolve_wan_model_paths(
 
     if !matches!(variant, WanVariant::Ti2v)
         && (lower_name.contains("wan2.2")
-        || lower_name.contains("animate")
-        || lower_name.contains("fun")
-        || lower_name.contains("control"))
+            || lower_name.contains("animate")
+            || lower_name.contains("fun")
+            || lower_name.contains("control"))
     {
         if let Some((low_noise, high_noise)) = find_any_wan_noise_pair(models_dir) {
             return (
@@ -3653,7 +3666,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            recipe.model_path.file_name().and_then(|value| value.to_str()),
+            recipe
+                .model_path
+                .file_name()
+                .and_then(|value| value.to_str()),
             Some("Wan2.2-TI2V-5B-Q4_K_M.gguf")
         );
         assert!(recipe.high_noise_model_path.is_none(), "{recipe:?}");
@@ -3666,11 +3682,7 @@ mod tests {
     fn wan22_a14b_prefers_wan22_vae_over_wan21_vae() {
         let diffuse_dir = ready_diffuse_dir("diffuse-wan22-a14b");
         let models_dir = temp_dir("models-wan22-a14b");
-        fs::write(
-            models_dir.join("wan2.2-t2v-lownoise-A14B-q4_k_m.gguf"),
-            b"",
-        )
-        .unwrap();
+        fs::write(models_dir.join("wan2.2-t2v-lownoise-A14B-q4_k_m.gguf"), b"").unwrap();
         fs::write(
             models_dir.join("wan2.2-t2v-highnoise-A14B-q4_k_m.gguf"),
             b"",
@@ -3689,7 +3701,11 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            recipe.vae_path.as_ref().and_then(|path| path.file_name()).and_then(|value| value.to_str()),
+            recipe
+                .vae_path
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .and_then(|value| value.to_str()),
             Some("Wan2.2_VAE.safetensors")
         );
         assert!(recipe.high_noise_model_path.is_some(), "{recipe:?}");
@@ -3700,16 +3716,8 @@ mod tests {
     fn wan22_a14b_requires_matching_quant_suffixes() {
         let diffuse_dir = ready_diffuse_dir("diffuse-wan22-a14b-quant");
         let models_dir = temp_dir("models-wan22-a14b-quant");
-        fs::write(
-            models_dir.join("wan2.2-t2v-lownoise-A14B-q4_k_m.gguf"),
-            b"",
-        )
-        .unwrap();
-        fs::write(
-            models_dir.join("wan2.2-t2v-highnoise-A14B-q8_0.gguf"),
-            b"",
-        )
-        .unwrap();
+        fs::write(models_dir.join("wan2.2-t2v-lownoise-A14B-q4_k_m.gguf"), b"").unwrap();
+        fs::write(models_dir.join("wan2.2-t2v-highnoise-A14B-q8_0.gguf"), b"").unwrap();
         fs::write(models_dir.join("Wan2.2_VAE.safetensors"), b"").unwrap();
         fs::write(models_dir.join("umt5-xxl-encoder-Q4_K_M.gguf"), b"").unwrap();
 
@@ -3723,8 +3731,12 @@ mod tests {
 
         assert!(!support.runtime_supported, "{support:?}");
         assert!(
-            support.compatibility_note.contains("same quantization suffix")
-                || support.compatibility_note.contains("matching Wan2.2 low-noise / high-noise quantization"),
+            support
+                .compatibility_note
+                .contains("same quantization suffix")
+                || support
+                    .compatibility_note
+                    .contains("matching Wan2.2 low-noise / high-noise quantization"),
             "{support:?}"
         );
     }
@@ -3733,11 +3745,7 @@ mod tests {
     fn wan22_high_noise_companion_is_not_presented_as_primary_model() {
         let diffuse_dir = ready_diffuse_dir("diffuse-wan22-highnoise");
         let models_dir = temp_dir("models-wan22-highnoise");
-        fs::write(
-            models_dir.join("wan2.2-t2v-lownoise-A14B-q4_k_m.gguf"),
-            b"",
-        )
-        .unwrap();
+        fs::write(models_dir.join("wan2.2-t2v-lownoise-A14B-q4_k_m.gguf"), b"").unwrap();
         fs::write(
             models_dir.join("wan2.2-t2v-highnoise-A14B-q4_k_m.gguf"),
             b"",
@@ -3754,8 +3762,12 @@ mod tests {
 
         assert!(!support.runtime_supported, "{support:?}");
         assert!(
-            support.compatibility_note.contains("companion diffusion weight")
-                || support.compatibility_note.contains("not the primary dropdown choice"),
+            support
+                .compatibility_note
+                .contains("companion diffusion weight")
+                || support
+                    .compatibility_note
+                    .contains("not the primary dropdown choice"),
             "{support:?}"
         );
     }
@@ -3769,7 +3781,9 @@ mod tests {
 
         assert!(friendly.is_some());
         assert!(
-            friendly.unwrap().contains("loader/conversion compatibility problem"),
+            friendly
+                .unwrap()
+                .contains("loader/conversion compatibility problem"),
             "{friendly:?}"
         );
     }

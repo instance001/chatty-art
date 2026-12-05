@@ -31,6 +31,12 @@ Download the Windows portable zip, extract it to a normal folder, then double-cl
 
 Chatty-art stores its runtime data beside the active app root. When running from a source checkout, that root is the repository folder. When running from a packaged executable, it is the executable's folder. Set `CHATTY_ART_BASE_PATH` to force a different portable data folder.
 
+The portable Windows release includes the app plus its bundled llama.cpp CPU/Vulkan support files. It deliberately excludes models, generated outputs, queue state, bridge telemetry, cloud settings, and optional realism or speech runtimes. The dashboard detects and reports missing optional pieces instead of downloading or changing them automatically.
+
+## ChattyCog integration
+
+Chatty-art is standalone first. When placed in ChattyCog's `modules/` folder, its optional capability declaration lets Cog draft and review media jobs, then stage them into Chatty-art's own queue after explicit human approval. Staging does not generate anything; Chatty-art still validates the request, owns the queue, and remains the only component that can run its generation workflow.
+
 On first run Chatty-art creates the folders it needs, including `models/`, `input/`, `outputs/`, `runtime/`, `diffuse_runtime/`, `audio_runtime/`, `bridge/incoming_assets/`, `workflows/`, and `runtime/config/`.
 
 Chatty-art is a simple local image/GIF/video/audio generator with:

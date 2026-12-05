@@ -4,13 +4,15 @@ mod cloud_ai;
 mod gguf;
 mod render;
 mod runtime;
-mod secrets;
 mod sdcpp;
+mod secrets;
 mod types;
 
 use std::{
     collections::{HashMap, VecDeque},
+    fs,
     io::ErrorKind,
+    io::Write,
     net::SocketAddr,
     path::{Component, Path, PathBuf},
     sync::{
@@ -30,12 +32,13 @@ use axum::{
     http::StatusCode,
     http::header::CONTENT_TYPE,
     response::{Html, IntoResponse},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use rand::random;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use tokio::{
     net::TcpListener,
@@ -68,21 +71,25 @@ use crate::{
     },
     sdcpp::{detect_sdcpp_support, generate_with_sdcpp, realism_runtime_status},
     types::{
-        AssetSource, BackendRuntimeStatus, CancelAccepted, CancelRequest, EstimateConfidence,
-        CloudConfig, CloudLaneAssignmentsResponse, CloudLaneAssignmentsUpdateRequest,
-        CloudLaneAssignmentsUpdateResponse, CloudProviderDeleteRequest, CloudProviderDeleteResponse,
-        CloudProviderEntry, CloudProviderKind, CloudProviderSummary, CloudProviderUpsertRequest,
-        CloudProviderUpsertResponse, CloudProviderVerifyRequest, CloudProviderVerifyResponse,
-        CloudProvidersResponse, GenerateAccepted, GenerateRequest, GenerationSettings,
-        GenerationStyle, HardwareProfile, InputAsset, LoraInfo, MediaKind, ModelBackend,
-        ModelInfo, OutputEntry, PrepareResponse, PromptAssistMode, ReferenceSummary,
-        ResolutionPreset, RuntimeAcceleration, RuntimeStatus, ServerEvent, TimeEstimate,
-        VideoResolutionPreset,
+        AssetSource, BackendRuntimeStatus, CancelAccepted, CancelRequest, CloudConfig,
+        CloudLaneAssignmentsResponse, CloudLaneAssignmentsUpdateRequest,
+        CloudLaneAssignmentsUpdateResponse, CloudProviderDeleteRequest,
+        CloudProviderDeleteResponse, CloudProviderEntry, CloudProviderKind, CloudProviderSummary,
+        CloudProviderUpsertRequest, CloudProviderUpsertResponse, CloudProviderVerifyRequest,
+        CloudProviderVerifyResponse, CloudProvidersResponse, EstimateConfidence, GenerateAccepted,
+        GenerateRequest, GenerationSettings, GenerationStyle, HardwareProfile, InputAsset,
+        LoraInfo, MediaKind, ModelBackend, ModelInfo, OutputEntry, PrepareResponse,
+        PromptAssistMode, ReferenceSummary, ResolutionPreset, RuntimeAcceleration, RuntimeStatus,
+        ServerEvent, TimeEstimate, VideoResolutionPreset,
     },
 };
 
 const MAX_RUNTIME_SEED: u64 = u32::MAX as u64;
 const GENERATION_CANCELED_MESSAGE: &str = "Generation canceled.";
+/// Staging validates inputs but must not leave an explicit human action waiting
+/// indefinitely on local model discovery or configuration checks. The queue is
+/// not read or mutated until every job has completed this validation.
+const MODULE_STAGE_VALIDATION_TIMEOUT: Duration = Duration::from_secs(20);
 const APP_LAYOUT_DIRS: &[&str] = &[
     "models",
     "models/loras",
@@ -117,6 +124,7 @@ struct AppPaths {
     config_dir: PathBuf,
     config_path: PathBuf,
     secrets_path: PathBuf,
+    staged_queue_path: PathBuf,
     diffuse_runtime_dir: PathBuf,
     audio_runtime_dir: PathBuf,
 }
@@ -133,6 +141,7 @@ impl AppPaths {
             config_dir: root.join("runtime").join("config"),
             config_path: app_config::default_config_path(&root.join("runtime")),
             secrets_path: secrets::default_secrets_path(&root.join("runtime")),
+            staged_queue_path: root.join("runtime").join("staged_queue.json"),
             diffuse_runtime_dir: root.join("diffuse_runtime"),
             audio_runtime_dir: root.join("audio_runtime"),
         })
@@ -211,11 +220,93 @@ struct AppState {
     gpu_telemetry: Arc<RwLock<GpuTelemetrySnapshot>>,
     hardware_profile: Arc<HardwareProfile>,
     active_jobs: Arc<Mutex<HashMap<Uuid, Arc<JobControl>>>>,
+    staged_queue: Arc<RwLock<StagedGenerationQueue>>,
 }
 
 #[derive(Debug)]
 struct JobControl {
     canceled: AtomicBool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StagedGenerationJob {
+    staged_job_id: Uuid,
+    request: GenerateRequest,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct StagedGenerationQueue {
+    revision: u64,
+    dirty: bool,
+    jobs: Vec<StagedGenerationJob>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StageGenerationRequest {
+    jobs: Vec<GenerateRequest>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+    #[serde(default)]
+    confirm_replace_dirty_queue: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct StageGenerationResponse {
+    staged_job_ids: Vec<Uuid>,
+    revision: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateStagedGenerationJobRequest {
+    request: GenerateRequest,
+    expected_revision: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModuleOperationStageRequest {
+    request_version: String,
+    module_id: String,
+    operation_id: String,
+    snapshot: serde_json::Value,
+    approval: ModuleOperationApproval,
+    #[serde(default)]
+    expected_module_revision: Option<u64>,
+    #[serde(default)]
+    confirm_replace_dirty_queue: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModuleOperationApproval {
+    record_version: String,
+    approval_id: String,
+    state: String,
+    snapshot_id: String,
+    snapshot_sha256: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModuleOperationSnapshot {
+    record_version: String,
+    snapshot_id: String,
+    module_id: String,
+    contract_version: String,
+    contract_sha256: String,
+    operation_id: String,
+    source_refs: Vec<ModuleOperationSourceReference>,
+    jobs: Vec<ModuleOperationSnapshotJob>,
+    snapshot_sha256: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModuleOperationSourceReference {
+    source_ref_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModuleOperationSnapshotJob {
+    item_id: String,
+    source_ref_id: String,
+    payload: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -369,6 +460,7 @@ async fn main() -> Result<()> {
     let gpu_telemetry = Arc::new(RwLock::new(initial_gpu_telemetry()));
     let hardware_profile = Arc::new(detect_hardware_profile().await);
     let cloud_config = Arc::new(RwLock::new(load_cloud_config(&paths.config_path)?));
+    let staged_queue = Arc::new(RwLock::new(load_staged_queue(&paths).await?));
     let state = AppState {
         paths: paths.clone(),
         cloud_config,
@@ -377,6 +469,7 @@ async fn main() -> Result<()> {
         gpu_telemetry: gpu_telemetry.clone(),
         hardware_profile,
         active_jobs: Arc::new(Mutex::new(HashMap::new())),
+        staged_queue,
     };
     spawn_gpu_sampler(gpu_telemetry);
 
@@ -400,6 +493,14 @@ async fn main() -> Result<()> {
         .route("/api/outputs", get(list_outputs))
         .route("/api/outputs/delete", post(delete_outputs))
         .route("/api/prepare", post(prepare_generate))
+        .route("/api/module-state", get(module_state))
+        .route("/api/staged-jobs", get(list_staged_jobs))
+        .route("/api/staged-jobs", post(stage_generation_jobs))
+        .route(
+            "/api/staged-jobs/{staged_job_id}",
+            put(update_staged_generation_job),
+        )
+        .route("/api/module-operations/stage", post(stage_module_operation))
         .route("/api/generate", post(start_generate))
         .route("/api/cancel", post(cancel_generate))
         .route("/ws", get(websocket_endpoint))
@@ -410,6 +511,11 @@ async fn main() -> Result<()> {
 
     match claim_server_address(7878).await? {
         ServerBinding::Existing(url) => {
+            // Cog clears its last live-endpoint record before launching a hosted
+            // workspace. If this Art instance was already serving, publish the
+            // endpoint again so a verified staging request can target the live
+            // module rather than falling back to a remembered URL.
+            write_runtime_endpoint_record(&paths, &url)?;
             info!("Chatty-art is already running at {url}");
             println!("Chatty-art is already running at {url}");
             if std::env::var("CHATTY_ART_NO_BROWSER").ok().as_deref() != Some("1") {
@@ -417,6 +523,7 @@ async fn main() -> Result<()> {
             }
         }
         ServerBinding::Fresh(listener, url) => {
+            write_runtime_endpoint_record(&paths, &url)?;
             info!("Chatty-art is running at {url}");
             println!("Chatty-art is running at {url}");
             if std::env::var("CHATTY_ART_NO_BROWSER").ok().as_deref() != Some("1") {
@@ -458,6 +565,29 @@ async fn claim_server_address(preferred_port: u16) -> Result<ServerBinding> {
         }
         Err(error) => Err(error.into()),
     }
+}
+
+fn write_runtime_endpoint_record(paths: &AppPaths, base_url: &str) -> Result<()> {
+    let record_path = paths.root_dir.join("bridge").join("runtime_endpoint.json");
+    let payload = serde_json::json!({
+        "module_id": "chatty_art",
+        "hosted_base_url": base_url,
+        "updated_at_unix_ms": Utc::now().timestamp_millis(),
+    });
+    let pending = record_path.with_extension(format!("json.{}.pending", Uuid::new_v4()));
+    std::fs::write(&pending, serde_json::to_vec_pretty(&payload)?)
+        .with_context(|| format!("write runtime endpoint at {}", pending.display()))?;
+    std::fs::rename(&pending, &record_path)
+        .or_else(|error| {
+            if error.kind() == ErrorKind::AlreadyExists {
+                std::fs::remove_file(&record_path)?;
+                std::fs::rename(&pending, &record_path)
+            } else {
+                Err(error)
+            }
+        })
+        .with_context(|| format!("publish runtime endpoint at {}", record_path.display()))?;
+    Ok(())
 }
 
 async fn is_chatty_art_instance(base_url: &str) -> bool {
@@ -668,19 +798,22 @@ fn validate_provider_entry_against_capabilities(
             "This saved account or route is not wired for Vision Assist yet.".to_string(),
         ));
     }
-    if !entry.capabilities.image_generation && !entry.image_generation_model_name.trim().is_empty() {
+    if !entry.capabilities.image_generation && !entry.image_generation_model_name.trim().is_empty()
+    {
         return Err((
             StatusCode::BAD_REQUEST,
             "This saved account or route is not wired for cloud image generation yet.".to_string(),
         ));
     }
-    if !entry.capabilities.video_generation && !entry.video_generation_model_name.trim().is_empty() {
+    if !entry.capabilities.video_generation && !entry.video_generation_model_name.trim().is_empty()
+    {
         return Err((
             StatusCode::BAD_REQUEST,
             "This saved account or route is not wired for cloud video generation yet.".to_string(),
         ));
     }
-    if !entry.capabilities.audio_generation && !entry.audio_generation_model_name.trim().is_empty() {
+    if !entry.capabilities.audio_generation && !entry.audio_generation_model_name.trim().is_empty()
+    {
         return Err((
             StatusCode::BAD_REQUEST,
             "This saved account or route is not wired for cloud speech generation yet.".to_string(),
@@ -702,9 +835,14 @@ async fn delete_cloud_provider(
     let mut config = state.cloud_config.write().await;
     let provider_id = request.id.trim().to_string();
     if provider_id.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "Provider id is required.".to_string()));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Provider id is required.".to_string(),
+        ));
     }
-    config.cloud_providers.retain(|entry| entry.id != provider_id);
+    config
+        .cloud_providers
+        .retain(|entry| entry.id != provider_id);
     if config.lane_assignments.prompt_assist == format!("cloud:{provider_id}") {
         config.lane_assignments.prompt_assist = "local_auto".to_string();
     }
@@ -728,7 +866,10 @@ async fn verify_cloud_provider(
 ) -> ApiResult<CloudProviderVerifyResponse> {
     let provider_id = request.id.trim().to_string();
     if provider_id.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "Provider id is required.".to_string()));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Provider id is required.".to_string(),
+        ));
     }
     let maybe_entry = {
         let config = state.cloud_config.read().await;
@@ -853,9 +994,13 @@ async fn resolve_prompt_assist_cloud_target(
         .iter()
         .find(|entry| entry.id == provider_id && entry.enabled)
         .cloned()
-        .ok_or_else(|| anyhow::anyhow!("The selected Prompt Assist cloud route is missing or disabled."))?;
-    let api_key = secrets::read_api_key(&state.paths.secrets_path, provider_id)?
-        .ok_or_else(|| anyhow::anyhow!("The selected Prompt Assist cloud route does not have a saved API key."))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!("The selected Prompt Assist cloud route is missing or disabled.")
+        })?;
+    let api_key =
+        secrets::read_api_key(&state.paths.secrets_path, provider_id)?.ok_or_else(|| {
+            anyhow::anyhow!("The selected Prompt Assist cloud route does not have a saved API key.")
+        })?;
     Ok(Some(PromptAssistCloudTarget { entry, api_key }))
 }
 
@@ -875,15 +1020,21 @@ async fn resolve_vision_assist_cloud_target(
         .iter()
         .find(|entry| entry.id == provider_id && entry.enabled)
         .cloned()
-        .ok_or_else(|| anyhow::anyhow!("The selected Vision Assist cloud route is missing or disabled."))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!("The selected Vision Assist cloud route is missing or disabled.")
+        })?;
     if !entry.capabilities.vision_assist {
         bail!("The selected Vision Assist cloud route is not marked as vision capable.");
     }
     if entry.vision_model_name.trim().is_empty() {
-        bail!("The selected Vision Assist cloud route does not have a Vision Assist model configured.");
+        bail!(
+            "The selected Vision Assist cloud route does not have a Vision Assist model configured."
+        );
     }
-    let api_key = secrets::read_api_key(&state.paths.secrets_path, provider_id)?
-        .ok_or_else(|| anyhow::anyhow!("The selected Vision Assist cloud route does not have a saved API key."))?;
+    let api_key =
+        secrets::read_api_key(&state.paths.secrets_path, provider_id)?.ok_or_else(|| {
+            anyhow::anyhow!("The selected Vision Assist cloud route does not have a saved API key.")
+        })?;
     Ok(Some(VisionAssistCloudTarget { entry, api_key }))
 }
 
@@ -911,16 +1062,23 @@ async fn resolve_media_generation_cloud_target(
     let audio_ready =
         entry.capabilities.audio_generation && !entry.audio_generation_model_name.trim().is_empty();
     if !image_ready && !video_ready && !audio_ready {
-        bail!("The selected cloud media route does not have a usable image, video, or audio generation model configured.");
+        bail!(
+            "The selected cloud media route does not have a usable image, video, or audio generation model configured."
+        );
     }
-    let api_key = secrets::read_api_key(&state.paths.secrets_path, provider_id)?
-        .ok_or_else(|| anyhow::anyhow!("The selected cloud media route does not have a saved API key."))?;
+    let api_key =
+        secrets::read_api_key(&state.paths.secrets_path, provider_id)?.ok_or_else(|| {
+            anyhow::anyhow!("The selected cloud media route does not have a saved API key.")
+        })?;
     Ok(Some(MediaGenerationCloudTarget { entry, api_key }))
 }
 
 fn is_speech_generation_model(model: &ModelInfo) -> bool {
     model.supports_voice_output
-        && matches!(model.backend, ModelBackend::AudioRuntime | ModelBackend::Cloud)
+        && matches!(
+            model.backend,
+            ModelBackend::AudioRuntime | ModelBackend::Cloud
+        )
 }
 
 async fn index_page() -> Html<&'static str> {
@@ -1271,8 +1429,12 @@ async fn prepare_generate(
     Json(request): Json<GenerateRequest>,
 ) -> ApiResult<PrepareResponse> {
     let context = resolve_generate_context(&state, request).await?;
-    let prompt_assist_cloud = resolve_prompt_assist_cloud_target(&state).await.map_err(internal_error)?;
-    let vision_assist_cloud = resolve_vision_assist_cloud_target(&state).await.map_err(internal_error)?;
+    let prompt_assist_cloud = resolve_prompt_assist_cloud_target(&state)
+        .await
+        .map_err(internal_error)?;
+    let vision_assist_cloud = resolve_vision_assist_cloud_target(&state)
+        .await
+        .map_err(internal_error)?;
     let reference_image_path = context
         .reference_asset
         .as_ref()
@@ -1355,15 +1517,550 @@ async fn prepare_generate(
             .iter()
             .zip(context.request.normalized_lora_selections().iter())
             .map(|(lora, selection)| {
-                format!(
-                    "{} @ {:.2}",
-                    lora.name,
-                    selection.weight.unwrap_or(1.0)
-                )
+                format!("{} @ {:.2}", lora.name, selection.weight.unwrap_or(1.0))
             })
             .collect(),
         supports_voice_output: context.model.supports_voice_output,
     }))
+}
+
+async fn list_staged_jobs(State(state): State<AppState>) -> ApiResult<StagedGenerationQueue> {
+    Ok(Json(state.staged_queue.read().await.clone()))
+}
+
+/// A compact, module-owned observation for coordinators. It has no mutation
+/// path and deliberately exposes only the state Art itself can substantiate.
+async fn module_state(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let queue = state.staged_queue.read().await.clone();
+    let active_job_count = state.active_jobs.lock().unwrap().len();
+    let queue_state = if queue.jobs.is_empty() {
+        "idle"
+    } else if queue.dirty {
+        "edited"
+    } else {
+        "staged"
+    };
+    let correlation_ids = queue
+        .jobs
+        .iter()
+        .map(|job| job.staged_job_id.to_string())
+        .collect::<Vec<_>>();
+    Json(serde_json::json!({
+        "observation_version": "1.0",
+        "module_id": "chatty_art",
+        "availability": if active_job_count > 0 { "busy" } else { "ready" },
+        "observed_at_unix_ms": now_unix_ms(),
+        "operation_states": [{
+            "operation_id": "stage_generation_queue",
+            "state": queue_state,
+            "correlation_ids": correlation_ids,
+        }],
+        "state": {
+            "queue_revision": queue.revision,
+            "queue_dirty": queue.dirty,
+            "staged_job_count": queue.jobs.len(),
+            "active_job_count": active_job_count,
+        }
+    }))
+}
+
+async fn load_staged_queue(paths: &AppPaths) -> Result<StagedGenerationQueue> {
+    let primary = &paths.staged_queue_path;
+    match fs::read(primary) {
+        Ok(bytes) => decode_staged_queue(&bytes, primary),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let backup = staged_queue_backup_path(primary);
+            match fs::read(&backup) {
+                Ok(bytes) => {
+                    let queue = decode_staged_queue(&bytes, &backup)?;
+                    fs::rename(&backup, primary).with_context(|| {
+                        format!("restore staged queue from {}", backup.display())
+                    })?;
+                    Ok(queue)
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    Ok(StagedGenerationQueue::default())
+                }
+                Err(error) => Err(error)
+                    .with_context(|| format!("read staged queue backup at {}", backup.display())),
+            }
+        }
+        Err(error) => {
+            Err(error).with_context(|| format!("read staged queue at {}", primary.display()))
+        }
+    }
+}
+
+async fn persist_staged_queue(paths: &AppPaths, queue: &StagedGenerationQueue) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(queue).context("serialize staged queue")?;
+    let primary = &paths.staged_queue_path;
+    let backup = staged_queue_backup_path(primary);
+    let pending = primary.with_file_name(format!(
+        "{}.{}.pending",
+        primary
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("staged_queue"),
+        Uuid::new_v4()
+    ));
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&pending)
+            .with_context(|| format!("create staged queue write at {}", pending.display()))?;
+        file.write_all(&bytes)
+            .with_context(|| format!("write staged queue at {}", pending.display()))?;
+        file.sync_all()
+            .with_context(|| format!("flush staged queue at {}", pending.display()))?;
+    }
+    if backup.exists() {
+        fs::remove_file(&backup)
+            .with_context(|| format!("remove stale staged queue backup at {}", backup.display()))?;
+    }
+    let moved_primary_to_backup = primary.exists();
+    if moved_primary_to_backup {
+        fs::rename(primary, &backup)
+            .with_context(|| format!("preserve staged queue backup at {}", backup.display()))?;
+    }
+    if let Err(error) = fs::rename(&pending, primary) {
+        if moved_primary_to_backup {
+            let _ = fs::rename(&backup, primary);
+        }
+        let _ = fs::remove_file(&pending);
+        return Err(error)
+            .with_context(|| format!("replace staged queue at {}", primary.display()));
+    }
+    if moved_primary_to_backup {
+        fs::remove_file(&backup)
+            .with_context(|| format!("remove staged queue backup at {}", backup.display()))?;
+    }
+    Ok(())
+}
+
+fn staged_queue_backup_path(primary: &Path) -> PathBuf {
+    primary.with_file_name(format!(
+        "{}.backup",
+        primary
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("staged_queue")
+    ))
+}
+
+fn decode_staged_queue(bytes: &[u8], path: &Path) -> Result<StagedGenerationQueue> {
+    serde_json::from_slice(bytes)
+        .with_context(|| format!("read staged queue at {}", path.display()))
+}
+
+fn replace_staged_queue(
+    current: &StagedGenerationQueue,
+    expected_revision: Option<u64>,
+    confirm_replace_dirty_queue: bool,
+    jobs: Vec<StagedGenerationJob>,
+) -> std::result::Result<StagedGenerationQueue, (StatusCode, String)> {
+    if expected_revision != Some(current.revision) {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "Staged queue changed (current revision {}). Reload and review it before replacing.",
+                current.revision
+            ),
+        ));
+    }
+    if current.dirty && !confirm_replace_dirty_queue {
+        return Err((
+            StatusCode::CONFLICT,
+            "The staged queue has unsaved Art-side edits. Review it and explicitly confirm replacement before staging new jobs.".to_string(),
+        ));
+    }
+    Ok(StagedGenerationQueue {
+        revision: current.revision.saturating_add(1),
+        dirty: false,
+        jobs,
+    })
+}
+
+async fn stage_generation_jobs(
+    State(state): State<AppState>,
+    Json(request): Json<StageGenerationRequest>,
+) -> ApiResult<StageGenerationResponse> {
+    stage_generation_queue(&state, request).await.map(Json)
+}
+
+async fn stage_generation_queue(
+    state: &AppState,
+    request: StageGenerationRequest,
+) -> std::result::Result<StageGenerationResponse, (StatusCode, String)> {
+    if request.jobs.is_empty() || request.jobs.len() > 64 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Stage between 1 and 64 distinct generation jobs.".to_string(),
+        ));
+    }
+    // Art validates every request against its current models, references and limits
+    // before replacing its own reviewable staged queue. This never invokes Generate.
+    for job in &request.jobs {
+        timeout(
+            MODULE_STAGE_VALIDATION_TIMEOUT,
+            resolve_generate_context(state, job.clone()),
+        )
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                "Module staging validation timed out before the queue was changed. Check the selected model or module configuration and retry."
+                    .to_string(),
+            )
+        })??;
+    }
+    let staged = request
+        .jobs
+        .into_iter()
+        .map(|request| StagedGenerationJob {
+            staged_job_id: Uuid::new_v4(),
+            request,
+        })
+        .collect::<Vec<_>>();
+    let staged_job_ids = staged.iter().map(|job| job.staged_job_id).collect();
+    let mut queue = state.staged_queue.write().await;
+    let replacement = replace_staged_queue(
+        &queue,
+        request.expected_revision,
+        request.confirm_replace_dirty_queue,
+        staged,
+    )?;
+    persist_staged_queue(&state.paths, &replacement)
+        .await
+        .map_err(internal_api_error)?;
+    *queue = replacement;
+    Ok(StageGenerationResponse {
+        staged_job_ids,
+        revision: queue.revision,
+    })
+}
+
+fn module_stage_payload_to_request(
+    state: &AppState,
+    payload: serde_json::Value,
+) -> std::result::Result<GenerateRequest, (StatusCode, String)> {
+    if let Ok(request) = serde_json::from_value::<GenerateRequest>(payload.clone()) {
+        return Ok(request);
+    }
+
+    #[derive(Deserialize)]
+    struct MinimalStageDraft {
+        prompt: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        kind: Option<MediaKind>,
+        #[serde(default)]
+        style: Option<GenerationStyle>,
+    }
+
+    let draft: MinimalStageDraft = serde_json::from_value(payload).map_err(|error| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("Staged job must be a complete generation request or a prompt draft: {error}"),
+        )
+    })?;
+    let kind = draft.kind.unwrap_or(MediaKind::Image);
+    let style = draft.style.unwrap_or(GenerationStyle::Realism);
+    let requested_model = draft
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("default"));
+    let model = if let Some(model) = requested_model {
+        model.to_string()
+    } else {
+        scan_models(
+            &state.paths.models_dir,
+            &state.paths.diffuse_runtime_dir,
+            &state.paths.audio_runtime_dir,
+        )
+        .map_err(internal_error)?
+        .into_iter()
+        .find(|candidate| {
+            candidate.runtime_supported
+                && candidate.generation_style == style
+                && candidate.supported_kinds.contains(&kind)
+                && !candidate.requires_reference
+        })
+        .map(|candidate| candidate.id)
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "No installed, ready-to-run model can satisfy this staged draft. Select a model in Art or provide a complete request.".to_string(),
+            )
+        })?
+    };
+
+    Ok(GenerateRequest {
+        prompt: draft.prompt,
+        negative_prompt: None,
+        batch_count: 1,
+        selected_lora: None,
+        selected_lora_weight: None,
+        selected_loras: Vec::new(),
+        prompt_assist: PromptAssistMode::Off,
+        model,
+        kind,
+        style,
+        settings: default_settings(),
+        reference_asset: None,
+        reference_intent: Default::default(),
+        end_reference_asset: None,
+        control_reference_asset: None,
+        selected_prompt_model: None,
+        selected_vision_model: None,
+        prepared_prompt: None,
+        prepared_negative_prompt: None,
+        prepared_note: None,
+        prepared_interpreter_model: None,
+        prepared_spoken_text: None,
+        audio_literal_prompt: None,
+        audio_segments: Vec::new(),
+        manual_focus_tags: Vec::new(),
+        manual_assumptions: Vec::new(),
+        manual_preserve_items: Vec::new(),
+        manual_change_targets: Vec::new(),
+        manual_avoid_items: Vec::new(),
+    })
+}
+
+async fn stage_module_operation(
+    State(state): State<AppState>,
+    Json(request): Json<ModuleOperationStageRequest>,
+) -> ApiResult<StageGenerationResponse> {
+    let jobs = validate_module_stage_request(&state, &request)?;
+    stage_generation_queue(
+        &state,
+        StageGenerationRequest {
+            jobs,
+            expected_revision: request.expected_module_revision,
+            confirm_replace_dirty_queue: request.confirm_replace_dirty_queue,
+        },
+    )
+    .await
+    .map(Json)
+}
+
+fn validate_module_stage_request(
+    state: &AppState,
+    request: &ModuleOperationStageRequest,
+) -> std::result::Result<Vec<GenerateRequest>, (StatusCode, String)> {
+    if request.request_version != "1.0"
+        || request.module_id != "chatty_art"
+        || request.operation_id != "stage_generation_queue"
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Unsupported module stage request.".to_string(),
+        ));
+    }
+    let contract_path = state.paths.root_dir.join("operation_capabilities.json");
+    let contract: serde_json::Value = serde_json::from_slice(
+        &fs::read(&contract_path).map_err(|error| internal_api_error(error.into()))?,
+    )
+    .map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Invalid operation contract: {error}"),
+        )
+    })?;
+    if contract
+        .get("module_id")
+        .and_then(serde_json::Value::as_str)
+        != Some("chatty_art")
+        || contract
+            .get("contract_version")
+            .and_then(serde_json::Value::as_str)
+            != Some("1.0")
+        || !contract_declares_stage_operation(&contract)
+    {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Installed operation contract is not usable for staging.".to_string(),
+        ));
+    }
+    let snapshot: ModuleOperationSnapshot = serde_json::from_value(request.snapshot.clone())
+        .map_err(|error| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("Invalid operation snapshot: {error}"),
+            )
+        })?;
+    if snapshot.record_version != "1.0"
+        || snapshot.module_id != request.module_id
+        || snapshot.contract_version != "1.0"
+        || snapshot.operation_id != request.operation_id
+        || snapshot.jobs.is_empty()
+        || snapshot.jobs.len() > 64
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Operation snapshot does not match this staging capability.".to_string(),
+        ));
+    }
+    if snapshot.contract_sha256 != sha256_canonical_json(&contract)
+        || snapshot.snapshot_sha256 != sha256_snapshot(&request.snapshot)?
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "Operation snapshot integrity or contract binding failed.".to_string(),
+        ));
+    }
+    if request.approval.record_version != "1.0"
+        || request.approval.state != "approved"
+        || request.approval.snapshot_id != snapshot.snapshot_id
+        || request.approval.snapshot_sha256 != snapshot.snapshot_sha256
+        || request.approval.approval_id != format!("approval-{}", &snapshot.snapshot_sha256[..16])
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Operation approval does not bind to this exact snapshot.".to_string(),
+        ));
+    }
+    let mut item_ids = std::collections::HashSet::new();
+    let mut source_ids = std::collections::HashSet::new();
+    for source in snapshot.source_refs {
+        if source.source_ref_id.trim().is_empty() || !source_ids.insert(source.source_ref_id) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Operation snapshot contains duplicate or invalid source bindings.".to_string(),
+            ));
+        }
+    }
+    let mut jobs = Vec::with_capacity(snapshot.jobs.len());
+    for job in snapshot.jobs {
+        if job.item_id.trim().is_empty()
+            || job.source_ref_id.trim().is_empty()
+            || !item_ids.insert(job.item_id)
+            || !source_ids.contains(&job.source_ref_id)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Operation snapshot contains duplicate or invalid job bindings.".to_string(),
+            ));
+        }
+        jobs.push(module_stage_payload_to_request(state, job.payload)?);
+    }
+    Ok(jobs)
+}
+
+fn contract_declares_stage_operation(contract: &serde_json::Value) -> bool {
+    contract
+        .get("operations")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|operations| {
+            operations.iter().any(|operation| {
+                operation
+                    .get("operation_id")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("stage_generation_queue")
+                    && operation
+                        .get("supported_actions")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|actions| {
+                            actions
+                                .iter()
+                                .any(|action| action.as_str() == Some("stage"))
+                        })
+            })
+        })
+}
+
+fn sha256_snapshot(
+    snapshot: &serde_json::Value,
+) -> std::result::Result<String, (StatusCode, String)> {
+    let mut canonical = snapshot.clone();
+    let object = canonical.as_object_mut().ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "Operation snapshot must be an object.".to_string(),
+        )
+    })?;
+    object.insert(
+        "snapshot_id".to_string(),
+        serde_json::Value::String(String::new()),
+    );
+    object.insert(
+        "snapshot_sha256".to_string(),
+        serde_json::Value::String(String::new()),
+    );
+    Ok(sha256_canonical_json(&canonical))
+}
+
+fn sha256_canonical_json(value: &serde_json::Value) -> String {
+    let bytes =
+        serde_json::to_vec(&canonicalize_json(value)).expect("canonical JSON serialization");
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn canonicalize_json(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Array(values) => {
+            serde_json::Value::Array(values.iter().map(canonicalize_json).collect())
+        }
+        serde_json::Value::Object(values) => {
+            let mut ordered = serde_json::Map::new();
+            let mut keys = values.keys().collect::<Vec<_>>();
+            keys.sort();
+            for key in keys {
+                ordered.insert(key.clone(), canonicalize_json(&values[key]));
+            }
+            serde_json::Value::Object(ordered)
+        }
+        scalar => scalar.clone(),
+    }
+}
+
+async fn update_staged_generation_job(
+    State(state): State<AppState>,
+    axum::extract::Path(staged_job_id): axum::extract::Path<Uuid>,
+    Json(request): Json<UpdateStagedGenerationJobRequest>,
+) -> ApiResult<StagedGenerationQueue> {
+    // The module validates edits before committing them. Cog never owns or silently
+    // synchronizes this queue; only an explicit Art-side save changes it.
+    resolve_generate_context(&state, request.request.clone()).await?;
+    let mut queue = state.staged_queue.write().await;
+    if queue.revision != request.expected_revision {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "Staged queue changed (current revision {}). Reload before saving edits.",
+                queue.revision
+            ),
+        ));
+    }
+    let Some(index) = queue
+        .jobs
+        .iter()
+        .position(|job| job.staged_job_id == staged_job_id)
+    else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "Staged job was not found.".to_string(),
+        ));
+    };
+    let mut updated = queue.clone();
+    updated.revision = updated.revision.saturating_add(1);
+    updated.dirty = true;
+    updated.jobs[index].request = request.request;
+    persist_staged_queue(&state.paths, &updated)
+        .await
+        .map_err(internal_api_error)?;
+    *queue = updated.clone();
+    Ok(Json(updated))
+}
+
+fn internal_api_error(error: anyhow::Error) -> (StatusCode, String) {
+    (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
 }
 
 async fn start_generate(
@@ -1397,7 +2094,8 @@ async fn start_generate(
             context.control_reference_asset,
             context.used_seed,
         )
-        .await {
+        .await
+        {
             if is_cancellation_error(&error) {
                 let _ = task_state.events.send(ServerEvent::Canceled {
                     job_id,
@@ -1494,8 +2192,9 @@ async fn resolve_generate_context(
         ));
     }
 
-    let media_generation_cloud_target =
-        resolve_media_generation_cloud_target(state).await.map_err(internal_error)?;
+    let media_generation_cloud_target = resolve_media_generation_cloud_target(state)
+        .await
+        .map_err(internal_error)?;
 
     let models = scan_models(
         &state.paths.models_dir,
@@ -1507,8 +2206,7 @@ async fn resolve_generate_context(
         if !request.normalized_lora_selections().is_empty() {
             return Err((
                 StatusCode::BAD_REQUEST,
-                "LoRA stacking is not available on the cloud media-generation lane."
-                    .to_string(),
+                "LoRA stacking is not available on the cloud media-generation lane.".to_string(),
             ));
         }
         match request.kind {
@@ -1522,7 +2220,9 @@ async fn resolve_generate_context(
                             .to_string(),
                     ));
                 }
-                if request.end_reference_asset.is_some() || request.control_reference_asset.is_some() {
+                if request.end_reference_asset.is_some()
+                    || request.control_reference_asset.is_some()
+                {
                     return Err((
                         StatusCode::BAD_REQUEST,
                         "Cloud image generation does not support end-frame or control-video references yet."
@@ -1634,7 +2334,9 @@ async fn resolve_generate_context(
                             .to_string(),
                     ));
                 }
-                if request.end_reference_asset.is_some() || request.control_reference_asset.is_some() {
+                if request.end_reference_asset.is_some()
+                    || request.control_reference_asset.is_some()
+                {
                     return Err((
                         StatusCode::BAD_REQUEST,
                         "Cloud video generation currently supports only the main still-image guide reference. End-frame and control-video references stay local-only."
@@ -1678,8 +2380,12 @@ async fn resolve_generate_context(
                     backend: ModelBackend::Cloud,
                     generation_style: request.style,
                     runtime_supported: true,
-                    compatibility_note: if matches!(target.entry.provider_kind, CloudProviderKind::Gemini) {
-                        "Cloud video generation route via Gemini's OpenAI-compatible Veo adapter.".to_string()
+                    compatibility_note: if matches!(
+                        target.entry.provider_kind,
+                        CloudProviderKind::Gemini
+                    ) {
+                        "Cloud video generation route via Gemini's OpenAI-compatible Veo adapter."
+                            .to_string()
                     } else {
                         "Cloud video generation route via the current deprecated OpenAI Videos API path.".to_string()
                     },
@@ -1699,7 +2405,9 @@ async fn resolve_generate_context(
     } else {
         let model = models
             .iter()
-            .find(|candidate| candidate.id == request.model || candidate.relative_path == request.model)
+            .find(|candidate| {
+                candidate.id == request.model || candidate.relative_path == request.model
+            })
             .cloned()
             .ok_or_else(|| {
                 (
@@ -1763,7 +2471,10 @@ async fn resolve_generate_context(
                 .ok_or_else(|| {
                     (
                         StatusCode::BAD_REQUEST,
-                        format!("LoRA '{}' was not found in models/loras/ or models/lora/.", requested.id),
+                        format!(
+                            "LoRA '{}' was not found in models/loras/ or models/lora/.",
+                            requested.id
+                        ),
                     )
                 })?;
 
@@ -1792,8 +2503,8 @@ async fn resolve_generate_context(
         Vec::new()
     };
 
-    let assets = scan_assets(&state.paths.input_dir, &state.paths.outputs_dir)
-        .map_err(internal_error)?;
+    let assets =
+        scan_assets(&state.paths.input_dir, &state.paths.outputs_dir).map_err(internal_error)?;
     let reference_asset = request.reference_asset.as_ref().and_then(|requested| {
         assets
             .iter()
@@ -1882,8 +2593,7 @@ async fn resolve_generate_context(
             {
                 return Err((
                     StatusCode::BAD_REQUEST,
-                    "Realism control-video input must be a video or GIF from the tray."
-                        .to_string(),
+                    "Realism control-video input must be a video or GIF from the tray.".to_string(),
                 ));
             }
 
@@ -1906,15 +2616,16 @@ async fn resolve_generate_context(
         )
     })?;
     request.settings.seed = Some(u64::from(used_seed));
-    let prompt_interpreter_model =
-        if request.prompt_assist != PromptAssistMode::Off && request.prepared_prompt.is_none() {
-            if let Some(selected_prompt_model) = request
-                .selected_prompt_model
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                Some(
+    let prompt_interpreter_model = if request.prompt_assist != PromptAssistMode::Off
+        && request.prepared_prompt.is_none()
+    {
+        if let Some(selected_prompt_model) = request
+            .selected_prompt_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(
                     models
                         .iter()
                         .find(|candidate| {
@@ -1945,8 +2656,8 @@ async fn resolve_generate_context(
                             }
                         })?,
                 )
-            } else {
-                Some(
+        } else {
+            Some(
                     choose_prompt_interpreter_model(&models, &model).ok_or_else(|| {
                         (
                             StatusCode::BAD_REQUEST,
@@ -1955,13 +2666,15 @@ async fn resolve_generate_context(
                         )
                     })?,
                 )
-            }
-        } else {
-            None
-        };
+        }
+    } else {
+        None
+    };
     let vision_interpreter_model = if request.prompt_assist != PromptAssistMode::Off
         && request.prepared_prompt.is_none()
-        && reference_asset.as_ref().is_some_and(|asset| asset.kind == MediaKind::Image)
+        && reference_asset
+            .as_ref()
+            .is_some_and(|asset| asset.kind == MediaKind::Image)
     {
         if let Some(selected_vision_model) = request
             .selected_vision_model
@@ -2106,10 +2819,7 @@ fn append_manual_prompt_note(
         additions.push(format!("Manual focus cues: {}", focus_tags.join(", ")));
     }
     if !assumptions.is_empty() {
-        additions.push(format!(
-            "Manual assumptions: {}",
-            assumptions.join(", ")
-        ));
+        additions.push(format!("Manual assumptions: {}", assumptions.join(", ")));
     }
     if !preserve_items.is_empty() {
         additions.push(format!(
@@ -2291,22 +3001,23 @@ async fn build_prompt_handoff(
         }
         return Ok(PreparedPromptState {
             effective_request,
-            prompt_assist_note: append_manual_prompt_note(&(if is_sound_audio && literal_audio_prompt.is_some() {
-                if use_literal_audio_directly {
-                    "Using the Words / Sounds field as the verbatim sound lane. Add prompt text above if you want extra texture or scene description."
+            prompt_assist_note: append_manual_prompt_note(
+                &(if is_sound_audio && literal_audio_prompt.is_some() {
+                    if use_literal_audio_directly {
+                        "Using the Words / Sounds field as the verbatim sound lane. Add prompt text above if you want extra texture or scene description."
                         .to_string()
+                    } else {
+                        "Prompt Assist stayed out of the Words / Sounds lane. Literal sound cues will be passed through verbatim while the main prompt remains descriptive."
+                        .to_string()
+                    }
                 } else {
-                    "Prompt Assist stayed out of the Words / Sounds lane. Literal sound cues will be passed through verbatim while the main prompt remains descriptive."
-                        .to_string()
-                }
-            } else {
-                String::new()
-            }),
-            &manual_assumptions,
-            &manual_focus_tags,
-            &manual_preserve_items,
-            &manual_change_targets,
-            &manual_avoid_items,
+                    String::new()
+                }),
+                &manual_assumptions,
+                &manual_focus_tags,
+                &manual_preserve_items,
+                &manual_change_targets,
+                &manual_avoid_items,
             ),
             compiled_prompt: None,
             prepared_spoken_text: None,
@@ -2348,8 +3059,7 @@ async fn build_prompt_handoff(
             .await?,
             format!(
                 "{} (cloud:{})",
-                cloud_target.entry.prompt_assist_model_name,
-                cloud_target.entry.display_name
+                cloud_target.entry.prompt_assist_model_name, cloud_target.entry.display_name
             ),
         )
     } else {
@@ -2591,9 +3301,7 @@ fn estimate_generation_time(
                     * backend_scale
                     * audio_segment_count.max(1.0)
             } else {
-                (12.0 + (audio_duration * audio_sequence_units) * 4.5)
-                    * step_scale
-                    * backend_scale
+                (12.0 + (audio_duration * audio_sequence_units) * 4.5) * step_scale * backend_scale
             }
         }
         (ModelBackend::AudioRuntime, MediaKind::Image | MediaKind::Gif | MediaKind::Video) => 1.0,
@@ -2601,7 +3309,8 @@ fn estimate_generation_time(
         (ModelBackend::Cloud, MediaKind::Audio) => 10.0 + prompt_word_count * 0.18,
         (ModelBackend::Cloud, MediaKind::Gif) => 1.0,
         (ModelBackend::Cloud, MediaKind::Video) => {
-            let duration_scale = (settings.video_duration_seconds.max(2) as f32 / 8.0).clamp(0.6, 2.5);
+            let duration_scale =
+                (settings.video_duration_seconds.max(2) as f32 / 8.0).clamp(0.6, 2.5);
             let size_scale = match settings.video_resolution.label() {
                 "1280x720" | "720x1280" => 1.0,
                 "1792x1024" | "1024x1792" => 1.35,
@@ -2695,8 +3404,7 @@ fn estimate_generation_time(
             if model.backend == ModelBackend::AudioRuntime && model.supports_voice_output {
                 format!(
                     "Speech estimate based on the spoken text length for {} across {} segment(s). Voice-reference cloning, if used, will slow it down.",
-                    model.name,
-                    audio_segment_count as usize
+                    model.name, audio_segment_count as usize
                 )
             } else if model.backend == ModelBackend::AudioRuntime {
                 format!(
@@ -3143,9 +3851,9 @@ async fn run_generation_job(
             )
         }
         ModelBackend::Cloud => {
-            let cloud_target = media_generation_cloud_target
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("Missing cloud media target for cloud generation job."))?;
+            let cloud_target = media_generation_cloud_target.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("Missing cloud media target for cloud generation job.")
+            })?;
             emit_progress(
                 &state,
                 job_id,
@@ -3227,7 +3935,9 @@ async fn run_generation_job(
                         .prepared_spoken_text
                         .clone()
                         .or_else(|| request.combined_audio_literal_prompt())
-                        .ok_or_else(|| anyhow::anyhow!("Cloud speech generation needs spoken text to voice."))?;
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("Cloud speech generation needs spoken text to voice.")
+                        })?;
                     let spoken_text = spoken_text_owned.trim();
                     if spoken_text.is_empty() {
                         return Err(anyhow::anyhow!(
@@ -3286,7 +3996,9 @@ async fn run_generation_job(
                     let reference_image_path = reference_asset
                         .as_ref()
                         .filter(|asset| asset.kind == MediaKind::Image)
-                        .map(|asset| asset.disk_path(&state.paths.input_dir, &state.paths.outputs_dir));
+                        .map(|asset| {
+                            asset.disk_path(&state.paths.input_dir, &state.paths.outputs_dir)
+                        });
                     let result = await_cancelable(
                         &job_control,
                         generate_cloud_video(
@@ -3324,12 +4036,18 @@ async fn run_generation_job(
                         if matches!(cloud_target.entry.provider_kind, CloudProviderKind::Gemini) {
                             format!(
                                 "Cloud video generation ran through {} using Gemini model {} at {} for {} second(s).",
-                                cloud_target.entry.display_name, result.model, result.size, result.seconds
+                                cloud_target.entry.display_name,
+                                result.model,
+                                result.size,
+                                result.seconds
                             )
                         } else {
                             format!(
                                 "Cloud video generation ran through {} using {} at {} for {} second(s). This OpenAI Videos API path is deprecated and must be replaced before September 24, 2026.",
-                                cloud_target.entry.display_name, result.model, result.size, result.seconds
+                                cloud_target.entry.display_name,
+                                result.model,
+                                result.size,
+                                result.seconds
                             )
                         },
                         None,
@@ -3629,7 +4347,10 @@ fn internal_error(error: anyhow::Error) -> (StatusCode, String) {
     )
 }
 
-fn summarize_provider(paths: &AppPaths, entry: &CloudProviderEntry) -> Result<CloudProviderSummary> {
+fn summarize_provider(
+    paths: &AppPaths,
+    entry: &CloudProviderEntry,
+) -> Result<CloudProviderSummary> {
     Ok(CloudProviderSummary {
         id: entry.id.clone(),
         display_name: entry.display_name.clone(),
@@ -3901,7 +4622,10 @@ fn available_lora_dirs(models_dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn import_bridge_lora_files(paths: &AppPaths, request: BridgeLoraImportRequest) -> Result<Vec<String>> {
+fn import_bridge_lora_files(
+    paths: &AppPaths,
+    request: BridgeLoraImportRequest,
+) -> Result<Vec<String>> {
     let lane_id = sanitize_bridge_lane_id(&request.lane_id);
     if lane_id.is_empty() {
         bail!("Bridge lane id is required.");
@@ -4035,7 +4759,10 @@ fn sanitize_output_relative_path(raw: &str) -> Option<PathBuf> {
     (!normalized.as_os_str().is_empty()).then_some(normalized)
 }
 
-fn delete_output_files(paths: &AppPaths, request: DeleteOutputsRequest) -> Result<DeleteOutputsResponse> {
+fn delete_output_files(
+    paths: &AppPaths,
+    request: DeleteOutputsRequest,
+) -> Result<DeleteOutputsResponse> {
     let mut relative_paths = request.relative_paths;
     relative_paths.sort();
     relative_paths.dedup();
@@ -4473,7 +5200,9 @@ fn meaningful_mmproj_tokens(name: &str) -> Vec<String> {
                 || token == "vl"
                 || (token.ends_with('b')
                     && token.len() >= 2
-                    && token[..token.len() - 1].chars().all(|ch| ch.is_ascii_digit()))
+                    && token[..token.len() - 1]
+                        .chars()
+                        .all(|ch| ch.is_ascii_digit()))
         })
         .filter(|token| {
             !matches!(
@@ -4609,7 +5338,9 @@ fn supports_auto_prompt_interpreter(model: &ModelInfo) -> bool {
 }
 
 fn supports_vision_interpreter(model: &ModelInfo) -> bool {
-    supports_prompt_interpreter(model) && model.supports_image_reference && model.mmproj_path.is_some()
+    supports_prompt_interpreter(model)
+        && model.supports_image_reference
+        && model.mmproj_path.is_some()
 }
 
 fn prompt_interpreter_sort_key(model: &ModelInfo) -> (u32, u8) {
@@ -4984,8 +5715,10 @@ mod tests {
     };
 
     use super::{
-        APP_LAYOUT_DIRS, AppPaths, MAX_RUNTIME_SEED, app_layout_path, build_prompt_handoff,
-        choose_prompt_interpreter_model, detect_model_support, parameter_hint, resolve_runtime_seed,
+        APP_LAYOUT_DIRS, AppPaths, MAX_RUNTIME_SEED, StagedGenerationQueue, app_layout_path,
+        build_prompt_handoff, choose_prompt_interpreter_model, detect_model_support,
+        load_staged_queue, parameter_hint, persist_staged_queue, replace_staged_queue,
+        resolve_runtime_seed, staged_queue_backup_path,
     };
     use crate::types::{
         AudioPromptSegment, GenerationSettings, GenerationStyle, MediaKind, ModelBackend,
@@ -5102,6 +5835,7 @@ mod tests {
             config_dir: runtime_dir.join("config"),
             config_path: crate::app_config::default_config_path(&runtime_dir),
             secrets_path: crate::secrets::default_secrets_path(&runtime_dir),
+            staged_queue_path: runtime_dir.join("staged_queue.json"),
             diffuse_runtime_dir: root.join("diffuse_runtime"),
             audio_runtime_dir: root.join("audio_runtime"),
         };
@@ -5123,6 +5857,10 @@ mod tests {
         assert_eq!(
             paths.secrets_path,
             paths.runtime_dir.join("config").join("cloud_secrets.json")
+        );
+        assert_eq!(
+            paths.staged_queue_path,
+            paths.runtime_dir.join("staged_queue.json")
         );
 
         for relative in APP_LAYOUT_DIRS {
@@ -5166,9 +5904,96 @@ mod tests {
             config_dir: PathBuf::from("."),
             config_path: PathBuf::from("."),
             secrets_path: PathBuf::from("."),
+            staged_queue_path: PathBuf::from("."),
             diffuse_runtime_dir: PathBuf::from("."),
             audio_runtime_dir: PathBuf::from("."),
         }
+    }
+
+    #[tokio::test]
+    async fn staged_queue_persists_revision_and_dirty_state() {
+        let root = temp_dir("staged-queue");
+        let runtime_dir = root.join("runtime");
+        fs::create_dir_all(&runtime_dir).unwrap();
+        let paths = AppPaths {
+            root_dir: root.clone(),
+            models_dir: root.join("models"),
+            input_dir: root.join("input"),
+            outputs_dir: root.join("outputs"),
+            runtime_dir: runtime_dir.clone(),
+            config_dir: runtime_dir.join("config"),
+            config_path: runtime_dir.join("config").join("preferences.json"),
+            secrets_path: runtime_dir.join("config").join("cloud_secrets.json"),
+            staged_queue_path: runtime_dir.join("staged_queue.json"),
+            diffuse_runtime_dir: root.join("diffuse_runtime"),
+            audio_runtime_dir: root.join("audio_runtime"),
+        };
+        let expected = StagedGenerationQueue {
+            revision: 7,
+            dirty: true,
+            jobs: Vec::new(),
+        };
+
+        persist_staged_queue(&paths, &expected).await.unwrap();
+        let loaded = load_staged_queue(&paths).await.unwrap();
+        assert_eq!(loaded.revision, 7);
+        assert!(loaded.dirty);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn staged_queue_recovers_from_backup_when_interrupted_between_renames() {
+        let root = temp_dir("staged-queue-recovery");
+        let runtime_dir = root.join("runtime");
+        fs::create_dir_all(&runtime_dir).unwrap();
+        let paths = AppPaths {
+            root_dir: root.clone(),
+            models_dir: root.join("models"),
+            input_dir: root.join("input"),
+            outputs_dir: root.join("outputs"),
+            runtime_dir: runtime_dir.clone(),
+            config_dir: runtime_dir.join("config"),
+            config_path: runtime_dir.join("config").join("preferences.json"),
+            secrets_path: runtime_dir.join("config").join("cloud_secrets.json"),
+            staged_queue_path: runtime_dir.join("staged_queue.json"),
+            diffuse_runtime_dir: root.join("diffuse_runtime"),
+            audio_runtime_dir: root.join("audio_runtime"),
+        };
+        let expected = StagedGenerationQueue {
+            revision: 4,
+            dirty: true,
+            jobs: Vec::new(),
+        };
+        let backup = staged_queue_backup_path(&paths.staged_queue_path);
+        fs::write(&backup, serde_json::to_vec(&expected).unwrap()).unwrap();
+
+        let recovered = load_staged_queue(&paths).await.unwrap();
+        assert_eq!(recovered.revision, 4);
+        assert!(recovered.dirty);
+        assert!(paths.staged_queue_path.exists());
+        assert!(!backup.exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn staged_queue_replacement_requires_current_revision_and_dirty_confirmation() {
+        let current = StagedGenerationQueue {
+            revision: 3,
+            dirty: true,
+            jobs: Vec::new(),
+        };
+
+        let stale = replace_staged_queue(&current, Some(2), true, Vec::new()).unwrap_err();
+        assert_eq!(stale.0, axum::http::StatusCode::CONFLICT);
+
+        let unconfirmed = replace_staged_queue(&current, Some(3), false, Vec::new()).unwrap_err();
+        assert_eq!(unconfirmed.0, axum::http::StatusCode::CONFLICT);
+
+        let replacement = replace_staged_queue(&current, Some(3), true, Vec::new()).unwrap();
+        assert_eq!(replacement.revision, 4);
+        assert!(!replacement.dirty);
     }
 
     fn tiny_gguf_with_architecture(architecture: &str) -> Vec<u8> {
@@ -5227,7 +6052,8 @@ mod tests {
 
     #[test]
     fn prompt_interpreter_auto_prefers_text_only_helper_over_multimodal() {
-        let selected = fake_model_with_multimodal_support("Qwen2.5-VL-7B-Instruct-Q4_K_M", "Vision");
+        let selected =
+            fake_model_with_multimodal_support("Qwen2.5-VL-7B-Instruct-Q4_K_M", "Vision");
         let text_only = fake_model("Qwen3-8B-abliterated-q8_0", "Text");
         let models = vec![selected.clone(), text_only.clone()];
         let chosen = choose_prompt_interpreter_model(&models, &selected).unwrap();
@@ -5236,7 +6062,8 @@ mod tests {
 
     #[test]
     fn prompt_interpreter_auto_falls_back_to_multimodal_when_text_only_missing() {
-        let selected = fake_model_with_multimodal_support("Qwen2.5-VL-7B-Instruct-Q4_K_M", "Vision");
+        let selected =
+            fake_model_with_multimodal_support("Qwen2.5-VL-7B-Instruct-Q4_K_M", "Vision");
         let models = vec![selected.clone()];
         let chosen = choose_prompt_interpreter_model(&models, &selected).unwrap();
         assert_eq!(chosen.name, selected.name);
@@ -5357,7 +6184,10 @@ mod tests {
         assert_eq!(support.backend, ModelBackend::AudioRuntime);
         assert_eq!(support.supported_kinds, vec![MediaKind::Audio]);
         assert!(support.supports_voice_output);
-        assert!(support.compatibility_note.contains("outetts"));
+        assert!(support
+            .compatibility_note
+            .to_ascii_lowercase()
+            .contains("outetts"));
     }
 
     #[test]
@@ -5405,8 +6235,7 @@ mod tests {
             selected_lora_weight: None,
             selected_loras: Vec::new(),
             prepared_prompt: Some(
-                "cinematic city rain ambience, spacious stereo field, soft reflections"
-                    .to_string(),
+                "cinematic city rain ambience, spacious stereo field, soft reflections".to_string(),
             ),
             prepared_negative_prompt: Some("distortion, clipping".to_string()),
             prepared_note: Some("Preview Handoff was reviewed before generation.".to_string()),
@@ -5452,14 +6281,18 @@ mod tests {
             prepared.effective_request.prompt,
             "cinematic city rain ambience, spacious stereo field, soft reflections"
         );
-        assert!(!prepared
-            .effective_request
-            .prompt
-            .contains("steady rain on pavement"));
-        assert!(!prepared
-            .effective_request
-            .prompt
-            .contains("distant thunder crack"));
+        assert!(
+            !prepared
+                .effective_request
+                .prompt
+                .contains("steady rain on pavement")
+        );
+        assert!(
+            !prepared
+                .effective_request
+                .prompt
+                .contains("distant thunder crack")
+        );
     }
 
     #[tokio::test]
@@ -5512,9 +6345,15 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(prepared.effective_request.prompt, "lush forest ambience, soft wind");
         assert_eq!(
-            prepared.effective_request.combined_audio_literal_prompt().as_deref(),
+            prepared.effective_request.prompt,
+            "lush forest ambience, soft wind"
+        );
+        assert_eq!(
+            prepared
+                .effective_request
+                .combined_audio_literal_prompt()
+                .as_deref(),
             Some("bird chirps, creek water")
         );
     }
@@ -5546,10 +6385,7 @@ mod tests {
             prepared_spoken_text: None,
             audio_literal_prompt: None,
             audio_segments: Vec::new(),
-            manual_focus_tags: vec![
-                "golden hour".to_string(),
-                "cinematic framing".to_string(),
-            ],
+            manual_focus_tags: vec!["golden hour".to_string(), "cinematic framing".to_string()],
             manual_assumptions: vec!["stormy coast".to_string()],
             manual_preserve_items: Vec::new(),
             manual_change_targets: Vec::new(),
@@ -5572,24 +6408,27 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(prepared
-            .effective_request
-            .prompt
-            .contains("golden hour"));
-        assert!(prepared
-            .effective_request
-            .prompt
-            .contains("cinematic framing"));
+        assert!(prepared.effective_request.prompt.contains("golden hour"));
+        assert!(
+            prepared
+                .effective_request
+                .prompt
+                .contains("cinematic framing")
+        );
         assert_eq!(
             prepared.focus_tags,
             vec!["golden hour".to_string(), "cinematic framing".to_string()]
         );
         assert_eq!(prepared.assumptions, vec!["stormy coast".to_string()]);
-        assert!(prepared
-            .prompt_assist_note
-            .contains("Manual assumptions: stormy coast"));
-        assert!(prepared
-            .prompt_assist_note
-            .contains("Manual focus cues: golden hour, cinematic framing"));
+        assert!(
+            prepared
+                .prompt_assist_note
+                .contains("Manual assumptions: stormy coast")
+        );
+        assert!(
+            prepared
+                .prompt_assist_note
+                .contains("Manual focus cues: golden hour, cinematic framing")
+        );
     }
 }

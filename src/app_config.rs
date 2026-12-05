@@ -32,10 +32,14 @@ pub fn save_cloud_config(path: &Path, config: &CloudConfig) -> Result<()> {
 }
 
 pub fn normalize_cloud_config(config: &mut CloudConfig) {
-    config.cloud_providers.retain_mut(|entry| normalize_provider_entry(entry));
     config
         .cloud_providers
-        .sort_by(|left, right| left.display_name.to_lowercase().cmp(&right.display_name.to_lowercase()));
+        .retain_mut(|entry| normalize_provider_entry(entry));
+    config.cloud_providers.sort_by(|left, right| {
+        left.display_name
+            .to_lowercase()
+            .cmp(&right.display_name.to_lowercase())
+    });
     config.lane_assignments = normalize_lane_assignments_for_providers(
         config.lane_assignments.clone(),
         &config.cloud_providers,
@@ -45,7 +49,8 @@ pub fn normalize_cloud_config(config: &mut CloudConfig) {
 pub fn normalize_lane_assignments(mut assignments: CloudLaneAssignments) -> CloudLaneAssignments {
     assignments.prompt_assist = normalize_lane_value(&assignments.prompt_assist, "local_auto");
     assignments.vision_assist = normalize_lane_value(&assignments.vision_assist, "local_auto");
-    assignments.media_generation = normalize_lane_value(&assignments.media_generation, "local_only");
+    assignments.media_generation =
+        normalize_lane_value(&assignments.media_generation, "local_only");
     assignments
 }
 
@@ -142,9 +147,7 @@ fn prompt_assist_provider_ready(entry: &CloudProviderEntry) -> bool {
 }
 
 fn vision_assist_provider_ready(entry: &CloudProviderEntry) -> bool {
-    entry.enabled
-        && entry.capabilities.vision_assist
-        && !entry.vision_model_name.trim().is_empty()
+    entry.enabled && entry.capabilities.vision_assist && !entry.vision_model_name.trim().is_empty()
 }
 
 fn media_generation_provider_ready(entry: &CloudProviderEntry) -> bool {

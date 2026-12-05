@@ -286,7 +286,6 @@ fn probe_outetts_runtime(audio_runtime_dir: &Path) -> RuntimeProbe {
 }
 
 fn probe_outetts_runtime_blocking(audio_runtime_dir: &Path) -> RuntimeProbe {
-
     let source_dir = outetts_source_dir(audio_runtime_dir);
     let runner_path = outetts_runner_path(audio_runtime_dir);
 
@@ -464,7 +463,6 @@ fn probe_stable_audio_runtime_blocking(
     audio_runtime_dir: &Path,
     package_dir: &Path,
 ) -> RuntimeProbe {
-
     let source_dir = stable_audio_source_dir(audio_runtime_dir);
     let runner_path = stable_audio_runner_path(audio_runtime_dir);
 
@@ -902,11 +900,13 @@ fn compose_stable_audio_segment_prompt(
     let base = request.prompt.trim();
     let label = normalized_audio_label(segment);
     let literal = segment.literal.trim();
-    let layer_direction = label
-        .as_deref()
-        .map(derive_stable_audio_layer_direction);
+    let layer_direction = label.as_deref().map(derive_stable_audio_layer_direction);
 
-    match (base.is_empty(), label.as_deref(), layer_direction.as_deref()) {
+    match (
+        base.is_empty(),
+        label.as_deref(),
+        layer_direction.as_deref(),
+    ) {
         (true, Some(label), maybe_direction) => {
             format!(
                 "{label}. {}. Preserve these exact words or sound cues: {literal}",
@@ -926,7 +926,9 @@ fn compose_stable_audio_segment_prompt(
             format!("{base}. Layer name: {label}")
         }
         (false, Some(label), None) => {
-            format!("{base}. Layer name: {label}. Preserve these exact words or sound cues: {literal}")
+            format!(
+                "{base}. Layer name: {label}. Preserve these exact words or sound cues: {literal}"
+            )
         }
         (false, None, _) if base.contains(literal) => base.to_string(),
         (false, None, _) => {
@@ -1001,8 +1003,12 @@ fn temp_audio_request_dir(prefix: &str, model_slug: &str, used_seed: u32) -> Res
         "chatty-art-{prefix}-{model_slug}-{used_seed}-{}",
         Uuid::new_v4()
     ));
-    fs::create_dir_all(&dir)
-        .with_context(|| format!("failed to create temporary audio directory {}", dir.display()))?;
+    fs::create_dir_all(&dir).with_context(|| {
+        format!(
+            "failed to create temporary audio directory {}",
+            dir.display()
+        )
+    })?;
     Ok(dir)
 }
 
@@ -1054,7 +1060,8 @@ fn mix_rendered_audio_segments(
         placements.push((clip, start_frames));
     }
 
-    let sample_rate = sample_rate.ok_or_else(|| anyhow::anyhow!("No audio segments were decodable."))?;
+    let sample_rate =
+        sample_rate.ok_or_else(|| anyhow::anyhow!("No audio segments were decodable."))?;
     let mut mixed = vec![0.0f32; total_frames.saturating_mul(2)];
 
     for (clip, start_frames) in placements {
@@ -1107,14 +1114,18 @@ fn decode_wav_as_stereo(path: &Path) -> Result<DecodedStereoWav> {
                     .samples::<i16>()
                     .map(|sample| sample.map(|value| value as f32 / i16::MAX as f32))
                     .collect::<std::result::Result<Vec<_>, _>>()
-                    .with_context(|| format!("failed to read i16 samples from {}", path.display()))?
+                    .with_context(|| {
+                        format!("failed to read i16 samples from {}", path.display())
+                    })?
             } else {
                 let scale = ((1i64 << (spec.bits_per_sample - 1)) - 1) as f32;
                 reader
                     .samples::<i32>()
                     .map(|sample| sample.map(|value| value as f32 / scale))
                     .collect::<std::result::Result<Vec<_>, _>>()
-                    .with_context(|| format!("failed to read i32 samples from {}", path.display()))?
+                    .with_context(|| {
+                        format!("failed to read i32 samples from {}", path.display())
+                    })?
             }
         }
     };
@@ -1645,13 +1656,16 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
-        compose_stable_audio_segment_prompt, detect_audio_runtime_package_support,
-        deterministic_segment_seed, derive_outetts_voice_characteristics,
-        outetts_tokenizer_repo, parse_runtime_probe,
+        compose_stable_audio_segment_prompt, derive_outetts_voice_characteristics,
+        detect_audio_runtime_package_support, deterministic_segment_seed, outetts_tokenizer_repo,
+        parse_runtime_probe,
     };
     use std::{fs, path::PathBuf};
 
-    use crate::types::{AudioPromptSegment, GenerateRequest, GenerationSettings, MediaKind, PromptAssistMode, ReferenceIntent, ResolutionPreset, VideoResolutionPreset};
+    use crate::types::{
+        AudioPromptSegment, GenerateRequest, GenerationSettings, MediaKind, PromptAssistMode,
+        ReferenceIntent, ResolutionPreset, VideoResolutionPreset,
+    };
 
     fn temp_dir(label: &str) -> PathBuf {
         let unique = SystemTime::now()

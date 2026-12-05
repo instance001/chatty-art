@@ -32,6 +32,18 @@
       <section class="left-column">
         <article class="panel">
           <div class="panel-header">
+            <h2>Staged queue</h2>
+            <span class="panel-note">Prepared inputs only — loading one never runs it</span>
+          </div>
+          <div id="stagedQueueSummary" class="setting-copy">No staged jobs loaded.</div>
+          <div id="stagedQueueList" class="prepared-list"></div>
+          <div class="panel-actions">
+            <button id="saveStagedJobButton" class="ghost-button" type="button" disabled>Save editor changes to staged job</button>
+          </div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-header">
             <h2>Prompt</h2>
             <div class="panel-header-actions">
               <span class="panel-note">Single-page dashboard</span>

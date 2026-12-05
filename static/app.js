@@ -31,6 +31,10 @@ const state = {
     media_generation: "local_only",
   },
   preparedHandoff: null,
+  stagedQueue: { revision: 0, dirty: false, jobs: [] },
+  loadedStagedJobId: null,
+  loadedStagedRequest: null,
+  loadedStagedEditorDirty: false,
   handoffTargets: [],
   selectedOutputIds: new Set(),
   handoffSending: false,
@@ -123,6 +127,9 @@ const elements = {
   preparedVisionSummary: document.getElementById("preparedVisionSummary"),
   preparedFocusTags: document.getElementById("preparedFocusTags"),
   preparedAssumptions: document.getElementById("preparedAssumptions"),
+  stagedQueueSummary: document.getElementById("stagedQueueSummary"),
+  stagedQueueList: document.getElementById("stagedQueueList"),
+  saveStagedJobButton: document.getElementById("saveStagedJobButton"),
   styleButtons: [...document.querySelectorAll("[data-style]")],
   workflowButtons: [...document.querySelectorAll("[data-workflow]")],
   styleSummary: document.getElementById("styleSummary"),
@@ -549,11 +556,26 @@ trackedSettingInputs.forEach((input) => {
 
 elements.prepareRequestButton.addEventListener("click", () => prepareGenerationRequest());
 elements.clearPreparedButton.addEventListener("click", () => clearPreparedHandoff());
+elements.saveStagedJobButton.addEventListener("click", () => saveLoadedStagedJob());
+elements.stagedQueueList.addEventListener("click", (event) => {
+  const button = event.target.closest("[data-load-staged-job]");
+  if (!button) {
+    return;
+  }
+  loadStagedJob(button.dataset.loadStagedJob);
+});
 elements.promptInput.addEventListener("input", () => clearPreparedHandoff());
 elements.negativePromptInput.addEventListener("input", () => clearPreparedHandoff());
 elements.audioLiteralPromptInput.addEventListener("input", () => clearPreparedHandoff());
 elements.manualFocusCuesInput.addEventListener("input", () => clearPreparedHandoff());
 elements.manualAssumptionsInput.addEventListener("input", () => clearPreparedHandoff());
+document.addEventListener("input", markLoadedStagedEditorDirty, true);
+document.addEventListener("change", markLoadedStagedEditorDirty, true);
+document.addEventListener("click", (event) => {
+  if (event.target.closest("[data-style], [data-workflow]")) {
+    markLoadedStagedEditorDirty();
+  }
+}, true);
 elements.promptAssistInput.addEventListener("change", () => clearPreparedHandoff());
 elements.promptAssistInput.addEventListener("change", () => renderPromptModelSelector());
 elements.promptAssistInput.addEventListener("change", () => renderVisionModelSelector());
@@ -657,6 +679,9 @@ startGpuTelemetryPolling();
 syncChattyCogBridgeStatus();
 window.setInterval(syncChattyCogBridgeStatus, 2000);
 window.setInterval(() => {
+  loadStagedQueue({ autoLoad: true });
+}, 1500);
+window.setInterval(() => {
   loadLoraInboxAssets({ silent: true });
 }, 3000);
 
@@ -671,6 +696,7 @@ async function refreshEverything() {
     loadAssets(),
     loadOutputs(),
     loadGpuTelemetry(),
+    loadStagedQueue(),
     loadAvailableHandoffTargets(),
   ]);
 }
@@ -4161,6 +4187,176 @@ function formatEstimateConfidence(confidence) {
   if (confidence === "high") return "high";
   if (confidence === "medium") return "medium";
   return "low";
+}
+
+function stagedQueueFingerprint(queue) {
+  return JSON.stringify({
+    revision: Number(queue.revision) || 0,
+    dirty: Boolean(queue.dirty),
+    jobIds: (Array.isArray(queue.jobs) ? queue.jobs : []).map((job) => job.staged_job_id || ""),
+  });
+}
+
+function markLoadedStagedEditorDirty() {
+  if (state.loadedStagedJobId) {
+    state.loadedStagedEditorDirty = true;
+  }
+}
+
+async function loadStagedQueue({ autoLoad = true, force = false } = {}) {
+  const previousFingerprint = stagedQueueFingerprint(state.stagedQueue);
+  let nextQueue;
+  try {
+    const queue = await fetchJson("/api/staged-jobs");
+    nextQueue = {
+      revision: Number(queue.revision) || 0,
+      dirty: Boolean(queue.dirty),
+      jobs: Array.isArray(queue.jobs) ? queue.jobs : [],
+    };
+  } catch {
+    nextQueue = { revision: 0, dirty: false, jobs: [] };
+  }
+
+  const changed = force || stagedQueueFingerprint(nextQueue) !== previousFingerprint;
+  if (!changed) {
+    return false;
+  }
+
+  state.stagedQueue = nextQueue;
+  renderStagedQueue();
+  const loadedJobStillExists = state.stagedQueue.jobs.some(
+    (job) => job.staged_job_id === state.loadedStagedJobId,
+  );
+  if (autoLoad && !state.loadedStagedEditorDirty && state.stagedQueue.jobs.length === 1
+      && (!state.loadedStagedJobId || !loadedJobStillExists)) {
+    loadStagedJob(state.stagedQueue.jobs[0].staged_job_id);
+  } else if (state.loadedStagedEditorDirty && !loadedJobStillExists && state.loadedStagedJobId) {
+    setProgress(
+      0.1,
+      "New staged input waiting",
+      "A newer staged queue arrived. Your unsaved editor changes remain intact; use Edit below when you are ready to load the new job.",
+    );
+  }
+  return true;
+}
+
+function renderStagedQueue() {
+  const queue = state.stagedQueue;
+  const jobCount = queue.jobs.length;
+  const dirtyCopy = queue.dirty
+    ? "Art-side edits are saved and protected from replacement."
+    : "No Art-side edits have been saved since this queue was staged.";
+  elements.stagedQueueSummary.textContent = jobCount
+    ? `${jobCount} staged ${jobCount === 1 ? "job" : "jobs"} · revision ${queue.revision}. Edit the loaded prompt and settings below, then save any changes to Art's queue.`
+    : "No staged jobs. Staging prepares inputs only; it does not generate anything.";
+  elements.stagedQueueList.innerHTML = jobCount
+    ? queue.jobs.map((job, index) => {
+      const request = job.request || {};
+      const label = `${formatKind(request.kind || "image")} · ${request.model || "No model"}`;
+      const selected = job.staged_job_id === state.loadedStagedJobId;
+      return `
+        <div class="staged-job-card">
+          <strong>${escapeHtml(`Job ${index + 1}: ${label}`)}</strong>
+          <span class="prepared-copy">${escapeHtml(request.prompt || "No prompt supplied.")}</span>
+          <button class="mini-ghost-button" type="button" data-load-staged-job="${escapeHtml(job.staged_job_id)}">${selected ? "Editing below" : "Edit below"}</button>
+        </div>
+      `;
+    }).join("")
+    : "";
+  elements.saveStagedJobButton.disabled = !state.loadedStagedJobId;
+}
+
+function loadStagedJob(stagedJobId) {
+  const job = state.stagedQueue.jobs.find((candidate) => candidate.staged_job_id === stagedJobId);
+  if (!job?.request) {
+    setProgress(0, "Staged queue", "That staged job is no longer available. Reload the queue and try again.");
+    return;
+  }
+  const request = job.request;
+  state.loadedStagedJobId = job.staged_job_id;
+  state.loadedStagedRequest = request;
+  state.loadedStagedEditorDirty = false;
+  state.generationStyle = request.style === "realism" ? "realism" : "expressive";
+  elements.promptInput.value = request.prompt || "";
+  elements.negativePromptInput.value = request.negative_prompt || "";
+  elements.audioLiteralPromptInput.value = request.audio_literal_prompt || "";
+  elements.prepareKindInput.value = request.kind || "image";
+  elements.batchCountInput.value = request.batch_count || 1;
+  elements.promptAssistInput.value = request.prompt_assist || "off";
+  elements.manualFocusCuesInput.value = (request.manual_focus_tags || []).join("\n");
+  elements.manualAssumptionsInput.value = (request.manual_assumptions || []).join("\n");
+  elements.manualPreserveInput.value = (request.manual_preserve_items || []).join("\n");
+  elements.manualChangeInput.value = (request.manual_change_targets || []).join("\n");
+  elements.manualAvoidInput.value = (request.manual_avoid_items || []).join("\n");
+  state.audioSegments = (request.audio_segments || []).map((segment) => ({ ...segment }));
+  state.loraSelections = (request.selected_loras || []).map((selection) => ({ ...selection }));
+  const settings = request.settings || {};
+  elements.temperatureInput.value = settings.temperature ?? elements.temperatureInput.value;
+  elements.stepsInput.value = settings.steps ?? elements.stepsInput.value;
+  elements.cfgInput.value = settings.cfg_scale ?? elements.cfgInput.value;
+  elements.samplerInput.value = settings.sampler ?? elements.samplerInput.value;
+  elements.schedulerInput.value = settings.scheduler ?? elements.schedulerInput.value;
+  elements.referenceStrengthInput.value = settings.reference_strength ?? elements.referenceStrengthInput.value;
+  elements.flowShiftInput.value = settings.flow_shift ?? elements.flowShiftInput.value;
+  elements.resolutionInput.value = settings.resolution ?? elements.resolutionInput.value;
+  elements.videoResolutionInput.value = settings.video_resolution ?? elements.videoResolutionInput.value;
+  elements.videoDurationInput.value = settings.video_duration_seconds ?? elements.videoDurationInput.value;
+  elements.videoFpsInput.value = settings.video_fps ?? elements.videoFpsInput.value;
+  elements.audioDurationInput.value = settings.audio_duration_seconds ?? elements.audioDurationInput.value;
+  elements.lowVramInput.checked = Boolean(settings.low_vram_mode);
+  state.primaryReference = state.assets.find((asset) => asset.id === request.reference_asset) || null;
+  state.endReference = state.assets.find((asset) => asset.id === request.end_reference_asset) || null;
+  state.controlReference = state.assets.find((asset) => asset.id === request.control_reference_asset) || null;
+  state.referenceIntent = request.reference_intent || "guide";
+  // Rebuild for the staged style first. Its model may not be an option in the
+  // previously active style's selector.
+  renderModels();
+  if ([...elements.modelSelect.options].some((option) => option.value === request.model)) {
+    elements.modelSelect.value = request.model;
+  }
+  renderStyleMode();
+  renderPrepareKindOptions();
+  renderPromptWorkflowMode();
+  renderAudioPromptInputs();
+  renderAdvancedRealismSettings();
+  renderReferenceIntentControls();
+  renderAssets();
+  refreshBatchCountCopy();
+  clearPreparedHandoff();
+  syncActionState();
+  renderStagedQueue();
+  setProgress(0.1, "Staged input loaded", "Review the prompt and settings, then save any changes to this staged job.");
+}
+
+async function saveLoadedStagedJob() {
+  const stagedJobId = state.loadedStagedJobId;
+  const original = state.loadedStagedRequest;
+  if (!stagedJobId || !original) {
+    return;
+  }
+  const request = buildBasePayload(elements.prepareKindInput.value || original.kind || "image");
+  request.settings.seed = original.settings?.seed ?? null;
+  if (!request.model) {
+    request.model = original.model;
+  }
+  try {
+    const response = await fetch(`/api/staged-jobs/${encodeURIComponent(stagedJobId)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ request, expected_revision: state.stagedQueue.revision }),
+    });
+    if (!response.ok) {
+      throw new Error((await response.text()) || "Unable to save staged edits.");
+    }
+    const queue = await response.json();
+    state.stagedQueue = queue;
+    state.loadedStagedRequest = queue.jobs.find((job) => job.staged_job_id === stagedJobId)?.request || null;
+    state.loadedStagedEditorDirty = false;
+    renderStagedQueue();
+    setProgress(0.12, "Staged edits saved", "Art saved these edits to its own queue.");
+  } catch (error) {
+    setProgress(0, "Staged queue", error.message || "Unable to save staged edits.");
+  }
 }
 
 function buildBasePayload(kind) {

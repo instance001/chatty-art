@@ -63,3 +63,12 @@ Current hosted bridge lanes / surfaces:
 Important boundary:
 - Chatty-art still owns its real files and generation state
 - ChattyCog only mediates approved copy-only handoffs and lightweight bridge summaries
+
+## Module operation and observation interface
+
+`operation_capabilities.json` declares Chatty-art's optional, versioned interface for a compatible host. It advertises `stage_generation_queue` through the module's own local HTTP endpoint and a read-only module-state observation.
+
+- ChattyCog may draft and present generation jobs for human review.
+- An approved stage request only populates Chatty-art's reviewable queue; it never starts generation.
+- Chatty-art validates the declared contract, immutable approval snapshot, and current queue revision before accepting the request.
+- ChattyCog does not own model selection, generation settings, queue state, or execution. Chatty-art remains fully usable without ChattyCog.

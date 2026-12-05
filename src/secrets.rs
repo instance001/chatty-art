@@ -11,9 +11,7 @@ use serde::{Deserialize, Serialize};
 #[serde(untagged)]
 enum SecretEntry {
     Plain(String),
-    Protected {
-        protected_b64: String,
-    },
+    Protected { protected_b64: String },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -539,6 +539,21 @@ code {
   font-size: 0.9rem;
 }
 
+.staged-job-card {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid rgba(77, 61, 118, 0.16);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.52);
+}
+
+.panel-actions {
+  display: flex;
+  justify-content: flex-start;
+  margin-top: 12px;
+}
+
 .selection-summary {
   min-height: 54px;
   padding: 0.9rem 1rem;

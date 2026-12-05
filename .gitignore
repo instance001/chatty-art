@@ -1,4 +1,5 @@
 /target
+/MECHANISM_AUDIT.md
 /.vs/
 /dist/
 /release/
@@ -7,6 +8,16 @@
 !/release/windows/
 !/release/windows/**
 /runtime/
+/bridge/status.json
+/bridge/runtime_endpoint.json
+/bridge/webview-data/
+/release/windows/bridge/
+/release/windows/config/
+/release/windows/input/
+/release/windows/models/
+/release/windows/outputs/
+/release/windows/runtime/config/
+/release/windows/runtime/staged_queue.json
 /kobold-runtime/
 /vision-parts/
 /manifest.json

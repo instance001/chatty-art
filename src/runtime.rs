@@ -268,9 +268,7 @@ pub async fn compile_prompt(
     } else {
         None
     };
-    let mut effective_vision_brief = vision_state
-        .as_ref()
-        .and_then(|state| state.brief.clone());
+    let mut effective_vision_brief = vision_state.as_ref().and_then(|state| state.brief.clone());
     apply_manual_vision_overrides(
         &mut effective_vision_brief,
         manual_preserve_items,
@@ -497,9 +495,7 @@ pub async fn compile_prompt_cloud(
     } else {
         None
     };
-    let mut effective_vision_brief = vision_state
-        .as_ref()
-        .and_then(|state| state.brief.clone());
+    let mut effective_vision_brief = vision_state.as_ref().and_then(|state| state.brief.clone());
     apply_manual_vision_overrides(
         &mut effective_vision_brief,
         manual_preserve_items,
@@ -646,17 +642,13 @@ async fn analyze_reference_image_cloud(
     reference: Option<&ReferenceSummary>,
     reference_image_path: &Path,
 ) -> Result<VisionAssistBrief> {
-    let reference = reference.ok_or_else(|| anyhow!("missing image reference for vision assist"))?;
+    let reference =
+        reference.ok_or_else(|| anyhow!("missing image reference for vision assist"))?;
     let schema = vision_assist_schema();
     let prompt = vision_assist_prompt(user_prompt, user_negative_prompt, reference);
-    let raw_output = generate_vision_assist_json(
-        cloud_entry,
-        api_key,
-        &prompt,
-        &schema,
-        reference_image_path,
-    )
-    .await?;
+    let raw_output =
+        generate_vision_assist_json(cloud_entry, api_key, &prompt, &schema, reference_image_path)
+            .await?;
     let extracted_json = extract_json_objects(&raw_output).into_iter().next();
     let brief = if let Some(json_blob) = extracted_json.as_deref() {
         serde_json::from_str::<VisionAssistBrief>(json_blob)
@@ -669,9 +661,7 @@ async fn analyze_reference_image_cloud(
     } else {
         serde_json::from_str::<VisionAssistBrief>(&raw_output)
             .map(normalize_vision_assist_brief)
-            .map_err(|error| {
-                anyhow!("Cloud Vision Assist did not return usable JSON: {error}")
-            })?
+            .map_err(|error| anyhow!("Cloud Vision Assist did not return usable JSON: {error}"))?
     };
     Ok(brief)
 }
@@ -685,7 +675,8 @@ async fn analyze_reference_image(
     reference: Option<&ReferenceSummary>,
     seed: u32,
 ) -> Result<VisionAssistBrief> {
-    let reference = reference.ok_or_else(|| anyhow!("missing image reference for vision assist"))?;
+    let reference =
+        reference.ok_or_else(|| anyhow!("missing image reference for vision assist"))?;
     let schema = vision_assist_schema();
     let prompt = vision_assist_prompt(user_prompt, user_negative_prompt, reference);
     let primary_attempt = invoke_llama_json::<VisionAssistBrief>(
@@ -723,12 +714,13 @@ async fn analyze_reference_image(
                 Ok(invoked) => Ok(normalize_vision_assist_brief(
                     expand_compact_vision_assist_brief(invoked.value),
                 )),
-                Err(compact_error) => Err(format_vision_assist_error(primary_error)
-                    .context(format!(
+                Err(compact_error) => {
+                    Err(format_vision_assist_error(primary_error).context(format!(
                         "A smaller compatibility retry also failed for '{}': {}",
                         model.name,
                         format_vision_assist_error(compact_error)
-                    ))),
+                    )))
+                }
             }
         }
         Err(primary_error) => Err(format_vision_assist_error(primary_error)),
@@ -1041,9 +1033,7 @@ async fn invoke_llama_json<T: DeserializeOwned>(
         .arg("on");
 
     if uses_multimodal_cli {
-        command
-            .arg("--chat-template")
-            .arg("vicuna");
+        command.arg("--chat-template").arg("vicuna");
     } else {
         command
             .arg("--single-turn")
@@ -1946,16 +1936,21 @@ fn normalize_vision_assist_brief(mut brief: VisionAssistBrief) -> VisionAssistBr
         brief.lighting.as_str(),
     ];
     let repeated_low_signal_terms = repeated_low_signal_terms(&field_texts);
-    brief.primary_subject = normalize_vision_text_field(&brief.primary_subject, &repeated_low_signal_terms);
+    brief.primary_subject =
+        normalize_vision_text_field(&brief.primary_subject, &repeated_low_signal_terms);
     brief.setting = normalize_vision_text_field(&brief.setting, &repeated_low_signal_terms);
     brief.composition = normalize_vision_text_field(&brief.composition, &repeated_low_signal_terms);
-    brief.camera_framing = normalize_vision_text_field(&brief.camera_framing, &repeated_low_signal_terms);
+    brief.camera_framing =
+        normalize_vision_text_field(&brief.camera_framing, &repeated_low_signal_terms);
     brief.lighting = normalize_vision_text_field(&brief.lighting, &repeated_low_signal_terms);
-    brief.style_keywords = normalize_vision_items(&brief.style_keywords, 6, &repeated_low_signal_terms);
+    brief.style_keywords =
+        normalize_vision_items(&brief.style_keywords, 6, &repeated_low_signal_terms);
     brief.palette = normalize_vision_items(&brief.palette, 6, &HashSet::new());
-    brief.important_objects = normalize_vision_items(&brief.important_objects, 8, &repeated_low_signal_terms);
+    brief.important_objects =
+        normalize_vision_items(&brief.important_objects, 8, &repeated_low_signal_terms);
     brief.preserve = normalize_vision_items(&brief.preserve, 8, &repeated_low_signal_terms);
-    brief.change_targets = normalize_vision_items(&brief.change_targets, 8, &repeated_low_signal_terms);
+    brief.change_targets =
+        normalize_vision_items(&brief.change_targets, 8, &repeated_low_signal_terms);
     brief.avoid = normalize_vision_items(&brief.avoid, 8, &repeated_low_signal_terms);
     brief
 }
@@ -2000,7 +1995,11 @@ fn format_vision_assist_error(error: InvokeError) -> anyhow::Error {
     }
 }
 
-fn normalize_vision_items(values: &[String], limit: usize, banned_terms: &HashSet<String>) -> Vec<String> {
+fn normalize_vision_items(
+    values: &[String],
+    limit: usize,
+    banned_terms: &HashSet<String>,
+) -> Vec<String> {
     let mut seen = HashSet::new();
     values
         .iter()

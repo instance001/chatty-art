@@ -13,6 +13,12 @@ Chatty-art is a standalone local tool first, but it is also ChattyCog-compatible
 
 (Drop me in ChattyCog's `modules/` folder!)
 
+## Standalone first, ChattyCog optional
+
+In the Windows portable release, the app and its bundled llama.cpp CPU/Vulkan support files are included, while models, outputs, cloud settings, bridge telemetry, queue state, and optional realism or speech runtimes are intentionally local to your installation.
+
+When Chatty-art is hosted by ChattyCog, Cog can prepare a reviewable JSON job proposal and—after your explicit approval—ask Chatty-art to stage it. Staging loads the job into Chatty-art's own editable queue; it never starts generation. You can edit the staged prompt and settings inside Chatty-art before deciding whether to run anything.
+
 ## What Chatty-art does
 
 Chatty-art is a local media generator.

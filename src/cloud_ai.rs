@@ -120,10 +120,16 @@ pub async fn generate_prompt_assist_json(
         | CloudProviderKind::Gemini
         | CloudProviderKind::XAiGrok
         | CloudProviderKind::DeepSeek => {
-            request_openai_chat_like_json(&client, entry, &base_url, api_key, model_name, prompt, schema, max_tokens).await
+            request_openai_chat_like_json(
+                &client, entry, &base_url, api_key, model_name, prompt, schema, max_tokens,
+            )
+            .await
         }
         CloudProviderKind::Anthropic => {
-            request_anthropic_json(&client, &base_url, api_key, model_name, prompt, schema, max_tokens).await
+            request_anthropic_json(
+                &client, &base_url, api_key, model_name, prompt, schema, max_tokens,
+            )
+            .await
         }
     }
 }
@@ -147,7 +153,9 @@ pub async fn verify_vision_assist(entry: &CloudProviderEntry, api_key: &str) -> 
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
     match entry.provider_kind {
-        CloudProviderKind::OpenAi | CloudProviderKind::OpenAiCompatible | CloudProviderKind::Gemini => {
+        CloudProviderKind::OpenAi
+        | CloudProviderKind::OpenAiCompatible
+        | CloudProviderKind::Gemini => {
             verify_openai_chat_like_with_note(
                 &client,
                 entry,
@@ -196,7 +204,9 @@ pub async fn generate_vision_assist_json(
         .timeout(std::time::Duration::from_secs(90))
         .build()?;
     match entry.provider_kind {
-        CloudProviderKind::OpenAi | CloudProviderKind::OpenAiCompatible | CloudProviderKind::Gemini => {
+        CloudProviderKind::OpenAi
+        | CloudProviderKind::OpenAiCompatible
+        | CloudProviderKind::Gemini => {
             request_openai_vision_json(
                 &client,
                 entry,
@@ -710,13 +720,16 @@ async fn parse_openai_image_generation_response(
     client: &reqwest::Client,
     body: &str,
 ) -> Result<CloudImageGenerationResult> {
-    let value: serde_json::Value = serde_json::from_str(body)
-        .map_err(|_| anyhow!("Provider returned invalid JSON while reading image generation output"))?;
+    let value: serde_json::Value = serde_json::from_str(body).map_err(|_| {
+        anyhow!("Provider returned invalid JSON while reading image generation output")
+    })?;
     let image = value
         .get("data")
         .and_then(|data| data.as_array())
         .and_then(|data| data.first())
-        .ok_or_else(|| anyhow!("Provider returned an unexpected image generation response shape"))?;
+        .ok_or_else(|| {
+            anyhow!("Provider returned an unexpected image generation response shape")
+        })?;
     let revised_prompt = image
         .get("revised_prompt")
         .and_then(|value| value.as_str())
@@ -1061,7 +1074,10 @@ async fn poll_openai_video_job(
             return Err(anyhow!(extract_error_message(status.as_u16(), &body)));
         }
         let job = parse_openai_video_job(&body)?;
-        if matches!(job.status.as_str(), "completed" | "failed" | "cancelled" | "canceled") {
+        if matches!(
+            job.status.as_str(),
+            "completed" | "failed" | "cancelled" | "canceled"
+        ) {
             return Ok(job);
         }
         tokio::time::sleep(delay).await;
@@ -1073,23 +1089,37 @@ async fn poll_openai_video_job(
 }
 
 fn parse_openai_video_job(body: &str) -> Result<OpenAiVideoJob> {
-    let value: serde_json::Value = serde_json::from_str(body)
-        .map_err(|_| anyhow!("Provider returned invalid JSON while reading video generation output"))?;
+    let value: serde_json::Value = serde_json::from_str(body).map_err(|_| {
+        anyhow!("Provider returned invalid JSON while reading video generation output")
+    })?;
     let id = value
         .get("id")
         .and_then(|value| value.as_str())
         .map(str::to_string)
-        .ok_or_else(|| anyhow!("Provider returned an unexpected video generation response shape"))?;
+        .ok_or_else(|| {
+            anyhow!("Provider returned an unexpected video generation response shape")
+        })?;
     let status = value
         .get("status")
         .and_then(|value| value.as_str())
         .map(str::to_string)
-        .ok_or_else(|| anyhow!("Provider returned an unexpected video generation response shape"))?;
-    let model = value.get("model").and_then(|value| value.as_str()).map(str::to_string);
-    let size = value.get("size").and_then(|value| value.as_str()).map(str::to_string);
-    let seconds = value
-        .get("seconds")
-        .and_then(|value| value.as_str().and_then(|raw| raw.parse::<u32>().ok()).or_else(|| value.as_u64().map(|raw| raw as u32)));
+        .ok_or_else(|| {
+            anyhow!("Provider returned an unexpected video generation response shape")
+        })?;
+    let model = value
+        .get("model")
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
+    let size = value
+        .get("size")
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
+    let seconds = value.get("seconds").and_then(|value| {
+        value
+            .as_str()
+            .and_then(|raw| raw.parse::<u32>().ok())
+            .or_else(|| value.as_u64().map(|raw| raw as u32))
+    });
     let error_message = value.get("error").and_then(parse_error_value);
     Ok(OpenAiVideoJob {
         id,
@@ -1474,8 +1504,9 @@ async fn request_openai_vision_json(
 }
 
 fn extract_openai_chat_text(body: &str) -> Result<String> {
-    let value: serde_json::Value = serde_json::from_str(body)
-        .map_err(|_| anyhow!("Provider returned invalid JSON while reading Prompt Assist output"))?;
+    let value: serde_json::Value = serde_json::from_str(body).map_err(|_| {
+        anyhow!("Provider returned invalid JSON while reading Prompt Assist output")
+    })?;
     let content = value
         .get("choices")
         .and_then(|choices| choices.as_array())
@@ -1501,8 +1532,9 @@ fn extract_openai_chat_text(body: &str) -> Result<String> {
 }
 
 fn extract_anthropic_text(body: &str) -> Result<String> {
-    let value: serde_json::Value = serde_json::from_str(body)
-        .map_err(|_| anyhow!("Provider returned invalid JSON while reading Prompt Assist output"))?;
+    let value: serde_json::Value = serde_json::from_str(body).map_err(|_| {
+        anyhow!("Provider returned invalid JSON while reading Prompt Assist output")
+    })?;
     let content = value
         .get("content")
         .and_then(|content| content.as_array())
@@ -1533,15 +1565,12 @@ fn extract_error_message(status: u16, body: &str) -> String {
 }
 
 fn extract_structured_error_message<'a>(value: &'a serde_json::Value) -> Option<&'a str> {
-    if let Some(message) = value
-        .get("error")
-        .and_then(|error| {
-            error
-                .get("message")
-                .and_then(|value| value.as_str())
-                .or_else(|| error.as_str())
-        })
-    {
+    if let Some(message) = value.get("error").and_then(|error| {
+        error
+            .get("message")
+            .and_then(|value| value.as_str())
+            .or_else(|| error.as_str())
+    }) {
         return Some(message);
     }
     if let Some(message) = value.get("message").and_then(|value| value.as_str()) {
@@ -1677,11 +1706,7 @@ fn gemini_native_base_url(base_url: &str) -> String {
 
 fn gemini_voice_name(voice_name: &str) -> &str {
     let trimmed = voice_name.trim();
-    if trimmed.is_empty() {
-        "Kore"
-    } else {
-        trimmed
-    }
+    if trimmed.is_empty() { "Kore" } else { trimmed }
 }
 
 fn build_gemini_speech_prompt(input: &str, instructions: Option<&str>) -> String {
@@ -1694,15 +1719,15 @@ fn build_gemini_speech_prompt(input: &str, instructions: Option<&str>) -> String
     } else {
         format!(
             "Read the following text exactly as written.\nUse these delivery directions but do not change the words.\n\nDelivery directions:\n{}\n\nSpoken text:\n{}",
-            direction,
-            input
+            direction, input
         )
     }
 }
 
 fn extract_gemini_tts_pcm(body: &str) -> Result<Vec<u8>> {
-    let value: serde_json::Value = serde_json::from_str(body)
-        .map_err(|_| anyhow!("Provider returned invalid JSON while reading Gemini speech output"))?;
+    let value: serde_json::Value = serde_json::from_str(body).map_err(|_| {
+        anyhow!("Provider returned invalid JSON while reading Gemini speech output")
+    })?;
     let audio_b64 = value
         .get("candidates")
         .and_then(|candidates| candidates.as_array())
@@ -1782,8 +1807,8 @@ mod tests {
         build_gemini_speech_prompt, default_capabilities, extract_error_message,
         extract_gemini_tts_pcm, gemini_native_base_url, generate_cloud_image,
         generate_cloud_speech, generate_prompt_assist_json, generate_vision_assist_json,
-        pcm_to_wav, validate_openai_video_request, verify_media_generation,
-        verify_prompt_assist, verify_vision_assist,
+        pcm_to_wav, validate_openai_video_request, verify_media_generation, verify_prompt_assist,
+        verify_vision_assist,
     };
     use crate::types::{CloudProviderEntry, CloudProviderKind};
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -1865,7 +1890,9 @@ mod tests {
                     }
                     buffer.extend_from_slice(&chunk[..read]);
                     if header_end.is_none() {
-                        if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                        if let Some(end) =
+                            buffer.windows(4).position(|window| window == b"\r\n\r\n")
+                        {
                             let body_start = end + 4;
                             let headers = String::from_utf8_lossy(&buffer[..end]);
                             for line in headers.lines() {
@@ -1898,7 +1925,8 @@ mod tests {
     }
 
     fn write_test_png(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("chatty-art-{name}-{}.png", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("chatty-art-{name}-{}.png", std::process::id()));
         let png = BASE64_STANDARD
             .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")
             .unwrap();
@@ -1915,9 +1943,11 @@ mod tests {
     #[test]
     fn openai_video_validation_rejects_1080p_on_non_pro_model() {
         let error = validate_openai_video_request("sora-2", "1920x1080", 8).unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("Use sora-2-pro if you want 1920x1080 or 1080x1920"));
+        assert!(
+            error
+                .to_string()
+                .contains("Use sora-2-pro if you want 1920x1080 or 1080x1920")
+        );
     }
 
     #[test]
@@ -1929,9 +1959,11 @@ mod tests {
     #[test]
     fn openai_video_validation_rejects_unsupported_duration_bucket() {
         let error = validate_openai_video_request("sora-2-pro", "1280x720", 6).unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("duration of 4, 8, 12, 16, or 20 seconds"));
+        assert!(
+            error
+                .to_string()
+                .contains("duration of 4, 8, 12, 16, or 20 seconds")
+        );
     }
 
     #[test]
@@ -2088,7 +2120,10 @@ mod tests {
             .unwrap();
         let request = request_rx.await.unwrap();
 
-        assert_eq!(status, "Health check passed for Prompt Assist via Anthropic.");
+        assert_eq!(
+            status,
+            "Health check passed for Prompt Assist via Anthropic."
+        );
         assert!(request.starts_with("POST /messages HTTP/1.1"));
         assert!(request.contains("x-api-key: test-anthropic-key"));
         assert!(request.contains("anthropic-version: 2023-06-01"));
@@ -2132,10 +2167,8 @@ mod tests {
 
     #[tokio::test]
     async fn xai_grok_prompt_verify_uses_openai_chat_shape() {
-        let (base_url, request_rx) = spawn_single_request_server(
-            r#"{"choices":[{"message":{"content":"OK"}}]}"#,
-        )
-        .await;
+        let (base_url, request_rx) =
+            spawn_single_request_server(r#"{"choices":[{"message":{"content":"OK"}}]}"#).await;
         let entry = CloudProviderEntry {
             display_name: "xAI Grok Prompt".to_string(),
             provider_kind: CloudProviderKind::XAiGrok,
@@ -2148,7 +2181,10 @@ mod tests {
         let status = verify_prompt_assist(&entry, "grok-test-key").await.unwrap();
         let request = request_rx.await.unwrap();
 
-        assert_eq!(status, "Health check passed for Prompt Assist via xAI Grok Prompt.");
+        assert_eq!(
+            status,
+            "Health check passed for Prompt Assist via xAI Grok Prompt."
+        );
         assert!(request.starts_with("POST /chat/completions HTTP/1.1"));
         assert!(request.contains("authorization: Bearer grok-test-key"));
         assert!(request.contains(r#""model":"grok-4-fast-reasoning""#));
@@ -2191,10 +2227,8 @@ mod tests {
 
     #[tokio::test]
     async fn deepseek_prompt_verify_uses_openai_chat_shape() {
-        let (base_url, request_rx) = spawn_single_request_server(
-            r#"{"choices":[{"message":{"content":"OK"}}]}"#,
-        )
-        .await;
+        let (base_url, request_rx) =
+            spawn_single_request_server(r#"{"choices":[{"message":{"content":"OK"}}]}"#).await;
         let entry = CloudProviderEntry {
             display_name: "DeepSeek Prompt".to_string(),
             provider_kind: CloudProviderKind::DeepSeek,
@@ -2204,10 +2238,15 @@ mod tests {
             ..CloudProviderEntry::default()
         };
 
-        let status = verify_prompt_assist(&entry, "deepseek-test-key").await.unwrap();
+        let status = verify_prompt_assist(&entry, "deepseek-test-key")
+            .await
+            .unwrap();
         let request = request_rx.await.unwrap();
 
-        assert_eq!(status, "Health check passed for Prompt Assist via DeepSeek Prompt.");
+        assert_eq!(
+            status,
+            "Health check passed for Prompt Assist via DeepSeek Prompt."
+        );
         assert!(request.starts_with("POST /chat/completions HTTP/1.1"));
         assert!(request.contains("authorization: Bearer deepseek-test-key"));
         assert!(request.contains(r#""model":"deepseek-chat""#));
@@ -2266,7 +2305,10 @@ mod tests {
             .unwrap();
         let request = request_rx.await.unwrap();
 
-        assert_eq!(status, "Health check passed for Vision Assist via Anthropic.");
+        assert_eq!(
+            status,
+            "Health check passed for Vision Assist via Anthropic."
+        );
         assert!(request.starts_with("POST /messages HTTP/1.1"));
         assert!(request.contains("x-api-key: test-anthropic-key"));
         assert!(request.contains("anthropic-version: 2023-06-01"));
@@ -2313,10 +2355,8 @@ mod tests {
 
     #[tokio::test]
     async fn openai_vision_verify_uses_openai_chat_shape() {
-        let (base_url, request_rx) = spawn_single_request_server(
-            r#"{"choices":[{"message":{"content":"OK"}}]}"#,
-        )
-        .await;
+        let (base_url, request_rx) =
+            spawn_single_request_server(r#"{"choices":[{"message":{"content":"OK"}}]}"#).await;
         let entry = CloudProviderEntry {
             display_name: "OpenAI Vision".to_string(),
             provider_kind: CloudProviderKind::OpenAi,
@@ -2326,10 +2366,15 @@ mod tests {
             ..CloudProviderEntry::default()
         };
 
-        let status = verify_vision_assist(&entry, "openai-test-key").await.unwrap();
+        let status = verify_vision_assist(&entry, "openai-test-key")
+            .await
+            .unwrap();
         let request = request_rx.await.unwrap();
 
-        assert_eq!(status, "Health check passed for Vision Assist via OpenAI Vision.");
+        assert_eq!(
+            status,
+            "Health check passed for Vision Assist via OpenAI Vision."
+        );
         assert!(request.starts_with("POST /chat/completions HTTP/1.1"));
         assert!(request.contains("authorization: Bearer openai-test-key"));
         assert!(request.contains(r#""model":"gpt-4.1-mini""#));
@@ -2373,10 +2418,8 @@ mod tests {
 
     #[tokio::test]
     async fn gemini_vision_verify_uses_openai_chat_shape() {
-        let (base_url, request_rx) = spawn_single_request_server(
-            r#"{"choices":[{"message":{"content":"OK"}}]}"#,
-        )
-        .await;
+        let (base_url, request_rx) =
+            spawn_single_request_server(r#"{"choices":[{"message":{"content":"OK"}}]}"#).await;
         let entry = CloudProviderEntry {
             display_name: "Gemini Vision".to_string(),
             provider_kind: CloudProviderKind::Gemini,
@@ -2386,10 +2429,15 @@ mod tests {
             ..CloudProviderEntry::default()
         };
 
-        let status = verify_vision_assist(&entry, "gemini-test-key").await.unwrap();
+        let status = verify_vision_assist(&entry, "gemini-test-key")
+            .await
+            .unwrap();
         let request = request_rx.await.unwrap();
 
-        assert_eq!(status, "Health check passed for Vision Assist via Gemini Vision.");
+        assert_eq!(
+            status,
+            "Health check passed for Vision Assist via Gemini Vision."
+        );
         assert!(request.starts_with("POST /chat/completions HTTP/1.1"));
         assert!(request.contains("authorization: Bearer gemini-test-key"));
         assert!(request.contains(r#""model":"gemini-3.5-flash""#));
@@ -2436,7 +2484,8 @@ mod tests {
         let png = BASE64_STANDARD
             .encode(BASE64_STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC").unwrap());
         let body = format!(r#"{{"data":[{{"b64_json":"{png}"}}]}}"#);
-        let (base_url, request_rx) = spawn_single_request_server(Box::leak(body.into_boxed_str())).await;
+        let (base_url, request_rx) =
+            spawn_single_request_server(Box::leak(body.into_boxed_str())).await;
         let entry = CloudProviderEntry {
             display_name: "Gemini Media".to_string(),
             provider_kind: CloudProviderKind::Gemini,
@@ -2470,7 +2519,8 @@ mod tests {
         let body = format!(
             r#"{{"candidates":[{{"content":{{"parts":[{{"inlineData":{{"data":"{audio}"}}}}]}}}}]}}"#
         );
-        let (base_url, request_rx) = spawn_single_request_server(Box::leak(body.into_boxed_str())).await;
+        let (base_url, request_rx) =
+            spawn_single_request_server(Box::leak(body.into_boxed_str())).await;
         let entry = CloudProviderEntry {
             display_name: "Gemini Speech".to_string(),
             provider_kind: CloudProviderKind::Gemini,
@@ -2492,7 +2542,10 @@ mod tests {
 
         assert_eq!(result.mime, "audio/wav");
         assert_eq!(result.voice, "Kore");
-        assert!(request.starts_with("POST /models/gemini-3.1-flash-tts-preview:generateContent HTTP/1.1"));
+        assert!(
+            request
+                .starts_with("POST /models/gemini-3.1-flash-tts-preview:generateContent HTTP/1.1")
+        );
         assert!(request.contains("x-goog-api-key: gemini-test-key"));
         assert!(request.contains(r#""voiceName":"Kore""#));
         assert!(request.contains("Hello there, traveler."));
@@ -2504,7 +2557,8 @@ mod tests {
         let png = BASE64_STANDARD
             .encode(BASE64_STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC").unwrap());
         let body = format!(r#"{{"data":[{{"b64_json":"{png}"}}]}}"#);
-        let (base_url, request_rx) = spawn_single_request_server(Box::leak(body.into_boxed_str())).await;
+        let (base_url, request_rx) =
+            spawn_single_request_server(Box::leak(body.into_boxed_str())).await;
         let entry = CloudProviderEntry {
             display_name: "OpenAI Media".to_string(),
             provider_kind: CloudProviderKind::OpenAi,
@@ -2534,12 +2588,8 @@ mod tests {
     #[tokio::test]
     async fn openai_speech_generation_uses_default_marin_voice() {
         let wav_body = "RIFFdemoWAVEfmt ";
-        let (base_url, mut requests) = spawn_sequence_server(vec![(
-            "200 OK",
-            "audio/wav",
-            wav_body,
-        )])
-        .await;
+        let (base_url, mut requests) =
+            spawn_sequence_server(vec![("200 OK", "audio/wav", wav_body)]).await;
         let entry = CloudProviderEntry {
             display_name: "OpenAI Speech".to_string(),
             provider_kind: CloudProviderKind::OpenAi,
@@ -2617,10 +2667,8 @@ mod tests {
 
     #[tokio::test]
     async fn openai_compatible_vision_verify_uses_openai_chat_shape() {
-        let (base_url, request_rx) = spawn_single_request_server(
-            r#"{"choices":[{"message":{"content":"OK"}}]}"#,
-        )
-        .await;
+        let (base_url, request_rx) =
+            spawn_single_request_server(r#"{"choices":[{"message":{"content":"OK"}}]}"#).await;
         let entry = CloudProviderEntry {
             display_name: "Compatible Vision".to_string(),
             provider_kind: CloudProviderKind::OpenAiCompatible,
@@ -2630,10 +2678,15 @@ mod tests {
             ..CloudProviderEntry::default()
         };
 
-        let status = verify_vision_assist(&entry, "compatible-key").await.unwrap();
+        let status = verify_vision_assist(&entry, "compatible-key")
+            .await
+            .unwrap();
         let request = request_rx.await.unwrap();
 
-        assert_eq!(status, "Health check passed for Vision Assist via Compatible Vision.");
+        assert_eq!(
+            status,
+            "Health check passed for Vision Assist via Compatible Vision."
+        );
         assert!(request.starts_with("POST /chat/completions HTTP/1.1"));
         assert!(request.contains("authorization: Bearer compatible-key"));
         assert!(request.contains(r#""model":"vision-compatible-model""#));
@@ -2692,8 +2745,8 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(error
-            .to_string()
-            .contains("Cloud media generation is not enabled for this generic OpenAI-compatible route yet."));
+        assert!(error.to_string().contains(
+            "Cloud media generation is not enabled for this generic OpenAI-compatible route yet."
+        ));
     }
 }
